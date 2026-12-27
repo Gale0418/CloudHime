@@ -13,6 +13,7 @@ mss==10.1.0
 opencv-python-headless==4.13.0.92
 opencc-py==1.4.2
 opencc-data==1.4.2
+Pillow==12.3.0
 numpy==2.2.6
 deep-translator==1.11.4
 ddgs==9.14.4

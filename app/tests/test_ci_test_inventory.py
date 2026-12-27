@@ -72,6 +72,20 @@ def test_ci_uses_explicit_requirements_without_in_process_llama():
     assert "Where-Object { $_.Trim() -and $_.Trim() -ne 'llama-cpp-python' }" not in workflow
     assert "llama-cpp-python" not in ci_requirements
 
+
+def test_ci_pins_the_same_pillow_wheel_as_the_windows_build():
+    """The comic detector suite imports PIL at collection time on a clean machine."""
+    def pillow_line(name: str) -> str:
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        (line,) = [line for line in lines if line.lower().startswith("pillow==")]
+        return line.lower()
+
+    ci = pillow_line("requirements-ci-lock-win-amd64-py310.txt")
+    assert ci == pillow_line("requirements-build-win-amd64-py310.txt")
+    assert ci.split()[0] == pillow_line("requirements-ci.txt")
+    assert " --hash=sha256:" in ci
+
+
 def test_gitignore_covers_cross_tool_probe_roots():
     ignore = (REPOSITORY_ROOT / ".gitignore").read_text(encoding="utf-8")
     required_patterns = (
