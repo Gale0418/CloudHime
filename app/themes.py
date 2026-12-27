@@ -74,12 +74,21 @@ class ThemeDefinition:
             fg = self.subtext
             border = "transparent"
         else:
-            bg = self.accent_soft
-            fg = self.accent
-            border = self.border
+            if self.key == "light":
+                bg = "rgba(114, 84, 220, 26)"
+                fg = "#5A3EC8"
+                border = "rgba(114, 84, 220, 76)"
+            elif self.key == "dark":
+                bg = "rgba(173, 154, 255, 38)"
+                fg = "#E2D8FF"
+                border = "rgba(173, 154, 255, 96)"
+            else:
+                bg = self.accent_soft
+                fg = self.accent
+                border = self.border
         return (
             f"color: {fg}; font-size: {int(size)}px; font-weight: 700; background-color: {bg}; "
-            f"border: 1px solid {border}; border-radius: 999px; padding: 4px 10px;"
+            f"border: 1px solid {border}; border-radius: 10px; padding: 5px 12px;"
         )
 
     def button_qss(self, variant: str = "default", radius: int = 10) -> str:
@@ -159,46 +168,101 @@ class ThemeDefinition:
             f"border-bottom: 1px solid {self.control_disabled_bg}; padding: 6px 12px 4px; }}"
         )
 
-    def jelly_button_qss(self, variant: str = "secondary", radius: int = 10) -> str:
-        """Soft relief for the CloudHime controls; retain a flat high-contrast fallback."""
+    def jelly_button_qss(self, variant: str = "secondary", radius: int = 11) -> str:
+        """Luminous celestial glass/gemstone button; retain a flat high-contrast fallback."""
         if self.key == "high_contrast":
             style = self.raised_button_qss(variant, radius)
             return style.replace(f"color: {self.checked_fg};", "color: #121212;") if variant == "primary" else style
         if variant == "primary":
-            top, bottom, edge, fg = (
-                ("#B8A8FF", "#6D52D9", "#533BB4", "#FFFFFF") if self.key == "light"
-                else ("#A993FF", "#654EC8", "#4936A4", "#FFFFFF")
+            if self.key == "light":
+                top, mid, bottom, edge, hover_top, hover_bottom, fg = (
+                    "#A98EFF", "#7B5CE6", "#5D3EC8", "#4B2EB0",
+                    "#B9A3FF", "#6A4AD9", "#FFFFFF",
+                )
+                checked_bg, checked_fg = "#5536BC", "#FFFFFF"
+            else:
+                top, mid, bottom, edge, hover_top, hover_bottom, fg = (
+                    "#C2AEFF", "#8D6EF2", "#6547CC", "#D8C9FF",
+                    "#D2C2FF", "#7759DE", "#FFFFFF",
+                )
+                checked_bg, checked_fg = "#B39DFF", "#16132B"
+            gradient = (
+                f"qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                f"stop:0 {top}, stop:0.48 {mid}, stop:1 {bottom})"
+            )
+            hover_gradient = (
+                f"qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                f"stop:0 {hover_top}, stop:1 {hover_bottom})"
             )
         else:
-            top, bottom, edge, fg = (
-                ("#FFFFFF", "#EAE6F8", "#C6BDE6", "#333052") if self.key == "light"
-                else ("#555477", "#333451", "#77729E", "#F8F5FF")
-            )
-        gradient = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:1 {bottom})"
+            if self.key == "light":
+                top, bottom, edge, hover_top, hover_bottom, fg = (
+                    "rgba(255, 255, 255, 246)", "rgba(239, 235, 252, 240)",
+                    "rgba(148, 128, 214, 132)",
+                    "rgba(255, 255, 255, 255)", "rgba(232, 224, 255, 250)",
+                    "#2E294E",
+                )
+                checked_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #8D70F0, stop:1 #6A4CD8)"
+                checked_fg = "#FFFFFF"
+            else:
+                top, bottom, edge, hover_top, hover_bottom, fg = (
+                    "rgba(64, 62, 104, 214)", "rgba(38, 37, 68, 224)",
+                    "rgba(164, 146, 230, 128)",
+                    "rgba(84, 78, 132, 232)", "rgba(50, 48, 86, 236)",
+                    "#F4F1FF",
+                )
+                checked_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #A88EFF, stop:1 #7B5EE2)"
+                checked_fg = "#FFFFFF"
+            gradient = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:1 {bottom})"
+            hover_gradient = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {hover_top}, stop:1 {hover_bottom})"
+        hover_border = "#D8AF56" if self.key == "light" else "#F2CA6B"
         return (
             f"QPushButton {{ background: {gradient}; color: {fg}; border: 1px solid {edge}; "
             f"border-top-color: {top}; border-bottom: 2px solid {edge}; border-radius: {int(radius)}px; "
-            "padding: 5px 9px 4px; font-weight: 700; }"
-            f"QPushButton:hover {{ border: 2px solid {self.focus}; border-top-color: {top}; }}"
-            f"QPushButton:pressed {{ background: {bottom}; border-top: 2px solid {edge}; border-bottom: 1px solid {top}; }}"
-            f"QPushButton:checked {{ background: {self.control_checked}; color: {self.checked_fg}; border: 1px solid {edge}; border-bottom: 2px solid {edge}; }}"
+            "padding: 6px 9px 5px; font-weight: 700; }"
+            f"QPushButton:hover {{ background: {hover_gradient}; border: 1px solid {hover_border}; "
+            f"border-bottom: 2px solid {hover_border}; }}"
+            f"QPushButton:pressed {{ background: {bottom}; border-top: 2px solid {edge}; border-bottom: 1px solid {top}; padding-top: 7px; padding-bottom: 4px; }}"
+            f"QPushButton:checked {{ background: {checked_bg}; color: {checked_fg}; border: 1px solid {hover_border}; border-bottom: 2px solid {edge}; }}"
             f"QPushButton:focus {{ border: 2px solid {self.focus}; }}"
             f"QPushButton:disabled {{ background: {self.control_disabled_bg}; color: {self.control_disabled_fg}; border: 1px solid {self.border}; }}"
         )
 
-    def combo_qss(self, radius: int = 8) -> str:
+    def combo_qss(self, radius: int = 9) -> str:
+        if self.key == "light":
+            bg = "rgba(255, 255, 255, 232)"
+            border = "rgba(136, 118, 202, 118)"
+            hover_border = "#7B5CE6"
+            popup_bg = "#FDFCFF"
+            sel_bg = "rgba(123, 92, 230, 34)"
+            arrow_color = "#5E46B8"
+        elif self.key == "dark":
+            bg = "rgba(38, 38, 68, 212)"
+            border = "rgba(166, 148, 232, 118)"
+            hover_border = "#C2AEFF"
+            popup_bg = "#20213D"
+            sel_bg = "rgba(173, 154, 255, 58)"
+            arrow_color = "#D4C6FF"
+        else:
+            bg = self.input_bg
+            border = self.border
+            hover_border = self.accent
+            popup_bg = self.panel_bg
+            sel_bg = self.accent_soft
+            arrow_color = self.text
         return (
-            f"QComboBox {{ background-color: {self.input_bg}; color: {self.text}; "
-            f"border: 1px solid {self.border}; border-radius: {int(radius)}px; padding: 6px 10px; }}"
-            f" QComboBox:hover {{ border-color: {self.accent}; }}"
-            f" QComboBox:focus {{ border: 2px solid {self.accent}; }}"
-            " QComboBox::drop-down { border: none; width: 22px; }"
+            f"QComboBox {{ background-color: {bg}; color: {self.text}; "
+            f"border: 1px solid {border}; border-radius: {int(radius)}px; padding: 6px 8px 6px 10px; font-weight: 600; }}"
+            f" QComboBox:hover {{ border-color: {hover_border}; }}"
+            f" QComboBox:focus {{ border: 2px solid {self.focus}; }}"
+            f" QComboBox:disabled {{ background-color: {self.control_disabled_bg}; color: {self.control_disabled_fg}; border-color: {self.border}; }}"
+            " QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 24px; }"
             " QComboBox::down-arrow { image: none; }"
-            f" QComboBox QAbstractItemView {{ background-color: {self.panel_bg}; color: {self.text}; "
-            f"selection-background-color: {self.accent_soft}; selection-color: {self.text}; "
-            f"border: 1px solid {self.border}; outline: 0px; }}"
-            f" QComboBox QAbstractItemView::item {{ min-height: 24px; padding: 4px 8px; }}"
-            f" QComboBox QAbstractItemView::item:selected {{ background-color: {self.accent_soft}; color: {self.text}; }}"
+            f" QComboBox QAbstractItemView {{ background-color: {popup_bg}; color: {self.text}; "
+            f"selection-background-color: {sel_bg}; selection-color: {self.text}; "
+            f"border: 1px solid {hover_border}; border-radius: 8px; padding: 4px; outline: 0px; }}"
+            f" QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }}"
+            f" QComboBox QAbstractItemView::item:selected {{ background-color: {sel_bg}; color: {self.text}; }}"
         )
 
     def bubble_qss(self, relief: bool = False) -> str:
@@ -285,11 +349,11 @@ THEME_DEFINITIONS: Dict[str, ThemeDefinition] = {
             settings_card_bg="rgba(255, 255, 255, 240)",
             settings_card_highlight="rgba(255, 255, 255, 255)",
             settings_card_edge="rgba(0, 0, 0, 15)",
-            provider_surface="rgba(255, 255, 255, 220)",
+            provider_surface="rgba(255, 255, 255, 120)",
             provider_border="rgba(0, 0, 0, 26)",
             provider_top_highlight="rgba(255, 255, 255, 245)",
             provider_bottom_edge="rgba(0, 0, 0, 34)",
-            nested_model_surface="rgba(248, 248, 250, 220)",
+            nested_model_surface="rgba(248, 248, 250, 88)",
             nested_model_border="rgba(0, 0, 0, 18)",
             provider_metadata="#6B6B72",
             settings_fallback_bg="rgba(242, 242, 247, 235)",
@@ -301,25 +365,25 @@ THEME_DEFINITIONS: Dict[str, ThemeDefinition] = {
             bubble_border="#DDDDDD",
             bubble_relief_fg="#39566B",
             bubble_relief_outline="rgba(255, 255, 255, 220)",
-            selection_fill="rgba(79, 195, 247, 0.18)",
-            selection_border="#4FC3F7",
-            selection_handle="#4FC3F7",
-            charge_normal_bg="#E8F8FB",
-            charge_normal_border="#7FC8E8",
+            selection_fill="rgba(123, 92, 230, 0.16)",
+            selection_border="#7B5CE6",
+            selection_handle="#D8AF56",
+            charge_normal_bg="rgba(243, 240, 255, 236)",
+            charge_normal_border="rgba(148, 128, 224, 142)",
             charge_normal_fill="#4FC3F7",
-            charge_normal_text="#3A5C72",
-            charge_warning_bg="#FFF4D6",
-            charge_warning_border="#E6B800",
+            charge_normal_text="#342962",
+            charge_warning_bg="rgba(255, 247, 224, 242)",
+            charge_warning_border="#E0B24C",
             charge_warning_fill="#F4C542",
-            charge_warning_text="#7A5A00",
-            charge_danger_bg="#FDE8E8",
+            charge_warning_text="#785408",
+            charge_danger_bg="rgba(255, 236, 238, 242)",
             charge_danger_border="#E57373",
             charge_danger_fill="#E53935",
             charge_danger_text="#8B1E1E",
-            charge_off_bg="#F2F5F7",
-            charge_off_border="#D7E0E8",
+            charge_off_bg="rgba(240, 238, 248, 220)",
+            charge_off_border="rgba(182, 174, 210, 152)",
             charge_off_fill="#B7C7D8",
-            charge_off_text="#6B7C8A",
+            charge_off_text="#615B72",
         ),
     ),
     "dark": ThemeDefinition(
@@ -374,11 +438,11 @@ THEME_DEFINITIONS: Dict[str, ThemeDefinition] = {
             settings_card_bg="rgba(44, 44, 46, 230)",
             settings_card_highlight="rgba(255, 255, 255, 255)",
             settings_card_edge="rgba(255, 255, 255, 20)",
-            provider_surface="rgba(44, 44, 46, 210)",
+            provider_surface="rgba(44, 44, 46, 120)",
             provider_border="rgba(255, 255, 255, 34)",
             provider_top_highlight="rgba(255, 255, 255, 58)",
             provider_bottom_edge="rgba(0, 0, 0, 90)",
-            nested_model_surface="rgba(58, 58, 60, 160)",
+            nested_model_surface="rgba(58, 58, 60, 88)",
             nested_model_border="rgba(255, 255, 255, 24)",
             provider_metadata="rgba(235, 235, 245, 185)",
             settings_fallback_bg="rgba(28, 28, 30, 242)",
@@ -390,25 +454,25 @@ THEME_DEFINITIONS: Dict[str, ThemeDefinition] = {
             bubble_border="#555555",
             bubble_relief_fg="#EAF7FF",
             bubble_relief_outline="rgba(0, 0, 0, 220)",
-            selection_fill="rgba(85, 199, 243, 0.22)",
-            selection_border="#55C7F3",
-            selection_handle="#55C7F3",
-            charge_normal_bg="#E8F8FB",
-            charge_normal_border="#7FC8E8",
+            selection_fill="rgba(173, 154, 255, 0.20)",
+            selection_border="#B39DFF",
+            selection_handle="#F2CA6B",
+            charge_normal_bg="rgba(34, 34, 68, 228)",
+            charge_normal_border="rgba(164, 148, 236, 136)",
             charge_normal_fill="#4FC3F7",
-            charge_normal_text="#3A5C72",
-            charge_warning_bg="#FFF4D6",
-            charge_warning_border="#E6B800",
+            charge_normal_text="#EAE5FF",
+            charge_warning_bg="rgba(64, 48, 24, 228)",
+            charge_warning_border="rgba(244, 197, 66, 168)",
             charge_warning_fill="#F4C542",
-            charge_warning_text="#7A5A00",
-            charge_danger_bg="#FDE8E8",
-            charge_danger_border="#E57373",
+            charge_warning_text="#FFE599",
+            charge_danger_bg="rgba(68, 26, 36, 228)",
+            charge_danger_border="rgba(229, 115, 115, 178)",
             charge_danger_fill="#E53935",
-            charge_danger_text="#8B1E1E",
-            charge_off_bg="#F2F5F7",
-            charge_off_border="#D7E0E8",
+            charge_danger_text="#FFD1D4",
+            charge_off_bg="rgba(36, 36, 56, 206)",
+            charge_off_border="rgba(140, 136, 174, 118)",
             charge_off_fill="#B7C7D8",
-            charge_off_text="#6B7C8A",
+            charge_off_text="#B8B4CC",
         ),
     ),
     "high_contrast": ThemeDefinition(

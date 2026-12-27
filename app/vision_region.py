@@ -112,10 +112,21 @@ def parse_region_vision_response(
 def _decode_json_response(raw_text: str) -> Any:
     match = re.fullmatch(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*", raw_text, re.DOTALL)
     candidate = match.group(1).strip() if match else raw_text.strip()
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                # Duplicate IDs or translations could silently attach text to
+                # the wrong bubble if the JSON decoder kept only the last one.
+                raise ValueError("Response is not valid JSON.")
+            result[key] = value
+        return result
+
     try:
-        decoder = json.JSONDecoder()
+        decoder = json.JSONDecoder(object_pairs_hook=unique_object)
         value, end = decoder.raw_decode(candidate)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise ValueError("Response is not valid JSON.") from exc
     if candidate[end:].strip():
         raise ValueError("Response contains text outside the JSON value.")

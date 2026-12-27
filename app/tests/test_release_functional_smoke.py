@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -355,6 +356,386 @@ def test_packaged_smoke_rejects_conflicting_modes(tmp_path):
         "schema_version": 1,
         "status": "failed",
     }
+
+
+def test_packaged_page_e2e_smoke_is_opt_in_and_writes_only_bbox_evidence(tmp_path, monkeypatch):
+    import packaged_functional_smoke as packaged
+
+    result_path = tmp_path / "page-result.json"
+    captured = {}
+    proxy_values = {
+        "HTTP_PROXY": "http://proxy.invalid:3128",
+        "https_proxy": "http://proxy.invalid:3128",
+        "ALL_PROXY": "socks5://proxy.invalid:1080",
+        "no_proxy": "localhost,127.0.0.1",
+        "CUSTOM_PROXY_HINT": "must also be removed",
+    }
+    for name, value in proxy_values.items():
+        monkeypatch.setenv(name, value)
+
+    def fake_page_runner(environment):
+        captured["environment"] = environment
+        captured["proxy_values"] = {name: os.environ.get(name) for name in proxy_values}
+        return {
+            "status": "passed",
+            "image_width": 970,
+            "image_height": 1187,
+            "ocr_result_count": 1,
+            "overlay_bubble_count": 1,
+            "overlay_association_count": 1,
+            "ocr_overlay_counts_match": True,
+            "all_boxes_within_image": True,
+            "boxes": [{
+                "index": 1,
+                "bbox_xywh": [12, 34, 56, 78],
+                "within_image": True,
+                "ocr_text": "PRIVATE OCR TEXT",
+            }],
+            "translation": "deterministic_mock",
+            "translation_is_real": False,
+            "python_network_policy": "non_loopback_denied",
+            "translation_text": "PRIVATE TRANSLATION",
+            "blocked_network_attempt_count": 0,
+            "overlay_image_saved": True,
+            "mock_translation_item_count": 1,
+            "qt_platform": "offscreen",
+            "secret": "must not persist",
+        }
+
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(tmp_path / "sample.png"),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    Path(environment[packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV]).write_bytes(b"image fixture")
+    assert packaged.run_packaged_functional_smoke(environ={}, page_runner=fake_page_runner) is None
+    assert not result_path.exists()
+    assert packaged.run_packaged_functional_smoke(environ=environment, page_runner=fake_page_runner) == 0
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload == {
+        "schema_version": 1,
+        "status": "passed",
+        "smoke_kind": "packaged_page_e2e",
+        "image_width": 970,
+        "image_height": 1187,
+        "ocr_result_count": 1,
+        "overlay_bubble_count": 1,
+        "overlay_association_count": 1,
+        "ocr_overlay_counts_match": True,
+        "all_boxes_within_image": True,
+        "boxes": [{"index": 1, "bbox_xywh": [12, 34, 56, 78], "within_image": True}],
+        "translation": "deterministic_mock",
+        "translation_is_real": False,
+        "python_network_policy": "non_loopback_denied",
+        "blocked_network_attempt_count": 0,
+        "overlay_image_saved": True,
+        "qt_platform": "offscreen",
+        "mock_translation_item_count": 1,
+    }
+    persisted = result_path.read_text(encoding="utf-8")
+    assert "PRIVATE OCR TEXT" not in persisted
+    assert "PRIVATE TRANSLATION" not in persisted
+    assert "must not persist" not in persisted
+    assert captured["environment"] is environment
+    assert all(value is None for value in captured["proxy_values"].values())
+    assert {name: os.environ.get(name) for name in proxy_values} == proxy_values
+
+
+def test_packaged_page_e2e_smoke_is_mutually_exclusive(tmp_path):
+    import json
+    import packaged_functional_smoke as packaged
+
+    result_path = tmp_path / "conflicting-page-result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_WINDOWS_OCR_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(tmp_path / "sample.png"),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    Path(environment[packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV]).write_bytes(b"image fixture")
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert json.loads(result_path.read_text(encoding="utf-8")) == {
+        "error_code": "packaged_functional_smoke_failed",
+        "schema_version": 1,
+        "status": "failed",
+    }
+
+
+def test_packaged_page_e2e_smoke_fails_closed_without_persisting_exception(tmp_path):
+    import json
+    import packaged_functional_smoke as packaged
+
+    result_path = tmp_path / "failed-page-result.json"
+
+    def fail_page_runner(_environment):
+        raise RuntimeError("PRIVATE OCR TEXT must not persist")
+
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(tmp_path / "sample.png"),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    Path(environment[packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV]).write_bytes(b"image fixture")
+    assert packaged.run_packaged_functional_smoke(
+        environ=environment,
+        page_runner=fail_page_runner,
+    ) == 2
+    assert json.loads(result_path.read_text(encoding="utf-8")) == {
+        "error_code": "packaged_functional_smoke_failed",
+        "schema_version": 1,
+        "status": "failed",
+    }
+    assert "PRIVATE OCR TEXT" not in result_path.read_text(encoding="utf-8")
+
+
+def test_packaged_page_e2e_smoke_does_not_mark_empty_runner_result_passed(tmp_path):
+    import json
+    import packaged_functional_smoke as packaged
+
+    result_path = tmp_path / "empty-page-result.json"
+    image_path = tmp_path / "sample.png"
+    image_path.write_bytes(b"image fixture")
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    assert packaged.run_packaged_functional_smoke(
+        environ=environment,
+        page_runner=lambda _environment: {},
+    ) == 2
+    assert json.loads(result_path.read_text(encoding="utf-8")) == {
+        "error_code": "packaged_functional_smoke_failed",
+        "schema_version": 1,
+        "status": "failed",
+    }
+
+
+def test_packaged_page_e2e_rejects_result_path_alias_of_input_without_overwrite(tmp_path):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "Page.PNG"
+    image_bytes = b"original input image bytes"
+    image_path.write_bytes(image_bytes)
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(tmp_path / "page.png"),
+    }
+    runner_called = False
+
+    def fail_if_called(_environment):
+        nonlocal runner_called
+        runner_called = True
+        pytest.fail("path conflict must be rejected before invoking the smoke runner")
+
+    assert packaged.run_packaged_functional_smoke(
+        environ=environment,
+        page_runner=fail_if_called,
+    ) == 2
+    assert image_path.read_bytes() == image_bytes
+    assert runner_called is False
+
+
+def test_packaged_page_e2e_rejects_result_symlink_to_input_without_overwrite(tmp_path):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "source.png"
+    image_bytes = b"original input image bytes"
+    image_path.write_bytes(image_bytes)
+    result_path = tmp_path / "result-link.json"
+    try:
+        result_path.symlink_to(image_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable in this Windows environment")
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert image_path.read_bytes() == image_bytes
+
+
+def test_packaged_page_e2e_rejects_overlay_path_alias_of_input(tmp_path):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "source.png"
+    image_bytes = b"original input image bytes"
+    image_path.write_bytes(image_bytes)
+    result_path = tmp_path / "result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+        packaged.PACKAGED_PAGE_E2E_OVERLAY_PATH_ENV: str(tmp_path / "." / "source.png"),
+    }
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert image_path.read_bytes() == image_bytes
+    assert not result_path.exists()
+
+
+def test_packaged_page_e2e_rejects_ancestor_junction_before_resolve_or_read(tmp_path, monkeypatch):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "source.png"
+    image_bytes = b"original image bytes"
+    image_path.write_bytes(image_bytes)
+    result_path = tmp_path / "result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    checked = []
+
+    def simulated_reparse_point(path):
+        checked.append(path)
+        return Path(path) == image_path.parent
+
+    original_resolve = Path.resolve
+    resolved = []
+
+    def track_resolve(path, *args, **kwargs):
+        resolved.append(path)
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(packaged, "_path_is_reparse_point", simulated_reparse_point)
+    monkeypatch.setattr(Path, "resolve", track_resolve)
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert image_path.parent in checked
+    assert resolved == []
+    assert image_path.read_bytes() == image_bytes
+    assert not result_path.exists()
+
+
+@pytest.mark.parametrize("path_role", ["image", "result", "overlay"])
+def test_packaged_page_e2e_rejects_unc_path_before_filesystem_access(tmp_path, monkeypatch, path_role):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "source.png"
+    image_path.write_bytes(b"image fixture")
+    result_path = tmp_path / "result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    if path_role == "image":
+        environment[packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV] = r"\\server\share\source.png"
+    elif path_role == "result":
+        environment[packaged.PACKAGED_SMOKE_RESULT_PATH_ENV] = r"\\server\share\result.json"
+    else:
+        environment[packaged.PACKAGED_PAGE_E2E_OVERLAY_PATH_ENV] = r"\\server\share\overlay.png"
+    monkeypatch.setattr(
+        packaged,
+        "_windows_drive_type",
+        lambda _root: pytest.fail("UNC paths must be rejected before volume lookup"),
+    )
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert not result_path.exists()
+
+
+@pytest.mark.parametrize("path_role", ["image", "result", "overlay"])
+def test_packaged_page_e2e_rejects_remote_volume_before_path_access(tmp_path, monkeypatch, path_role):
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "source.png"
+    image_path.write_bytes(b"image fixture")
+    result_path = tmp_path / "result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    if path_role == "image":
+        environment[packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV] = r"Z:\source.png"
+    elif path_role == "result":
+        environment[packaged.PACKAGED_SMOKE_RESULT_PATH_ENV] = r"Z:\result.json"
+    else:
+        environment[packaged.PACKAGED_PAGE_E2E_OVERLAY_PATH_ENV] = r"Z:\overlay.png"
+    checked_roots = []
+
+    def drive_type(root):
+        checked_roots.append(root)
+        return 4 if root.casefold() == "z:\\" else 3
+
+    monkeypatch.setattr(packaged, "_windows_drive_type", drive_type)
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert "Z:\\" in checked_roots
+    assert not result_path.exists()
+
+
+def test_packaged_page_e2e_network_audit_guard_allows_loopback_only_per_call():
+    import sys
+    import packaged_functional_smoke as packaged
+
+    start_index = packaged._install_page_e2e_network_guard()
+    try:
+        sys.audit("socket.connect", object(), ("127.0.0.1", 8080))
+        sys.audit("socket.getaddrinfo", "localhost", 8080, 0, 0)
+        with pytest.raises(RuntimeError, match="non-loopback Python network disabled"):
+            sys.audit("socket.connect", object(), ("203.0.113.7", 443))
+        with pytest.raises(RuntimeError, match="non-loopback Python network disabled"):
+            sys.audit("socket.getaddrinfo", "proxy.example.test", 443, 0, 0)
+        assert len(packaged._NETWORK_ATTEMPTS) == start_index + 2
+    finally:
+        packaged._deactivate_page_e2e_network_guard()
+
+    assert packaged._NETWORK_AUDIT_ACTIVE is False
+    # sys.addaudithook is permanent, so prove it is inert after this smoke call.
+    sys.audit("socket.connect", object(), ("203.0.113.8", 443))
+    assert len(packaged._NETWORK_ATTEMPTS) == start_index + 2
+
+
+def test_packaged_page_e2e_rejects_oversized_file_before_read_or_decode(tmp_path, monkeypatch):
+    import cv2
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "oversized.png"
+    image_path.write_bytes(b"12345")
+    result_path = tmp_path / "oversized-result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    monkeypatch.setattr(packaged, "PACKAGED_PAGE_E2E_MAX_IMAGE_BYTES", 4)
+    monkeypatch.setattr(cv2, "imdecode", lambda *_args, **_kwargs: pytest.fail("oversized input reached decoder"))
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert image_path.read_bytes() == b"12345"
+    assert json.loads(result_path.read_text(encoding="utf-8"))["status"] == "failed"
+
+
+def test_packaged_page_e2e_rejects_oversized_header_before_opencv_decode(tmp_path, monkeypatch):
+    import cv2
+    import packaged_functional_smoke as packaged
+
+    image_path = tmp_path / "oversized-header.png"
+    ok, encoded = cv2.imencode(".png", np.zeros((2, 2, 3), dtype=np.uint8))
+    assert ok
+    image_path.write_bytes(encoded.tobytes())
+    result_path = tmp_path / "oversized-header-result.json"
+    environment = {
+        packaged.PACKAGED_PAGE_E2E_SMOKE_ENV: "1",
+        packaged.PACKAGED_SMOKE_IMAGE_PATH_ENV: str(image_path),
+        packaged.PACKAGED_SMOKE_RESULT_PATH_ENV: str(result_path),
+    }
+    monkeypatch.setattr(packaged, "PACKAGED_PAGE_E2E_MAX_IMAGE_PIXELS", 1)
+    monkeypatch.setattr(cv2, "imdecode", lambda *_args, **_kwargs: pytest.fail("oversized image reached OpenCV"))
+    assert packaged.run_packaged_functional_smoke(environ=environment) == 2
+    assert json.loads(result_path.read_text(encoding="utf-8"))["status"] == "failed"
+
+
+def test_packaged_page_e2e_overlay_writer_never_overwrites_existing_file(tmp_path):
+    import packaged_functional_smoke as packaged
+
+    overlay_path = tmp_path / "overlay.png"
+    original = b"existing output"
+    overlay_path.write_bytes(original)
+    with pytest.raises(FileExistsError):
+        packaged._write_overlay_image_exclusive(overlay_path, b"new image")
+    assert overlay_path.read_bytes() == original
 
 
 def test_packaged_functional_smoke_writes_redacted_success_summary(tmp_path):

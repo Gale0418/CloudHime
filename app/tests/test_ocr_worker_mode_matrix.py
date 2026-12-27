@@ -1,5 +1,5 @@
-from types import SimpleNamespace
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -8,6 +8,8 @@ from PySide6.QtCore import QRect
 from PySide6.QtGui import QFont
 
 import cloudhime_workers as workers_module
+from google_translation_transport import GoogleTranslationQueueBusyError
+from translation_orchestrator import TranslationCancelled
 from translation_providers import LocalRequestCancelled, TranslationResult
 from scan_pipeline import ScanErrorCode, ScanOutcome, ScanStage
 from ocr_backends import OCRBackendFailure, OCRResult
@@ -473,6 +475,214 @@ def test_manga_page_region_does_not_treat_landscape_screen_as_page(qtbot):
         worker.cleanup()
 
 
+def test_manga_page_region_extends_only_across_page_like_top_band(qtbot):
+    worker = OCRWorker()
+    page_with_heading = np.zeros((1000, 900, 3), dtype=np.uint8)
+    page_with_heading[:980, :870] = 255
+    page_with_toolbar = np.zeros_like(page_with_heading)
+    page_with_toolbar[60:980, :870] = 255
+    page_with_toolbar[:60] = 30
+    try:
+        heading_region = worker.detect_manga_page_region(page_with_heading)
+        toolbar_region = worker.detect_manga_page_region(page_with_toolbar)
+
+        assert heading_region is not None and heading_region[1] == 0
+        assert toolbar_region is not None and toolbar_region[1] >= 30
+    finally:
+        worker.cleanup()
+
+
+def test_manga_mode_defaults_enabled_and_setter_normalizes_to_bool(qtbot):
+    worker = OCRWorker()
+    try:
+        assert worker.manga_mode_enabled is True
+        worker.set_manga_mode_enabled(0)
+        assert worker.manga_mode_enabled is False
+        worker.set_manga_mode_enabled("enabled")
+        assert worker.manga_mode_enabled is True
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize("manga_mode_enabled", [False, True])
+def test_fullscreen_manga_mode_selects_manga_or_generic_region_detection(
+    monkeypatch, qtbot, manga_mode_enabled
+):
+    image = np.zeros((600, 1000, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    worker.manga_mode_enabled = manga_mode_enabled
+    worker.ocr_backends = [object()]
+    worker.google_ocr_enabled = False
+    worker.auto_threshold_enabled = False
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.capture_scan_area = lambda: (image, 0, 0)
+    worker.detect_manga_page_region = Mock(return_value=None)
+    worker.normalize_manga_page_region = Mock(return_value=None)
+    worker.detect_text_dense_regions = Mock(return_value=[(10, 20, 300, 200)])
+    worker.run_ocr_with_best_threshold = Mock(
+        return_value=(100, [{"text": "Hello", "x": 20, "y": 30, "w": 40, "h": 16}])
+    )
+    worker.has_any_multimodal_ai = lambda: False
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker.translate_items_with_ai_and_providers = lambda texts, _parts, _items: (
+        ["你好"] * len(texts), ["google"] * len(texts)
+    )
+    worker.trigger_background_threshold_refresh = lambda *args, **kwargs: None
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        if manga_mode_enabled:
+            worker.detect_manga_page_region.assert_called_with(image)
+            worker.detect_manga_page_region.assert_called_once_with(image)
+            worker.normalize_manga_page_region.assert_called_once_with(image, None)
+            worker.detect_text_dense_regions.assert_called_once_with(image)
+        else:
+            worker.detect_manga_page_region.assert_not_called()
+            worker.normalize_manga_page_region.assert_not_called()
+            worker.detect_text_dense_regions.assert_called_once_with(image)
+            worker.detect_text_dense_regions.reset_mock()
+            assert worker.get_ocr_regions(image, page_region=(0, 0, 80, 80)) == [
+                (10, 20, 300, 200)
+            ]
+            worker.detect_manga_page_region.assert_not_called()
+            worker.detect_text_dense_regions.assert_called_once_with(image)
+        assert worker.run_ocr_with_best_threshold.call_args.args[3] == [
+            (10, 20, 300, 200)
+        ]
+    finally:
+        worker.cleanup()
+
+
+def test_get_ocr_regions_page_already_checked_preserves_dense_region_output(qtbot):
+    image = np.zeros((120, 240, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.manga_mode_enabled = True
+    worker.detect_manga_page_region = Mock(return_value=None)
+    worker.detect_text_dense_regions = Mock(return_value=[(12, 18, 80, 40)])
+    try:
+        baseline = worker.get_ocr_regions(image)
+        worker.detect_manga_page_region.reset_mock()
+        worker.detect_text_dense_regions.reset_mock()
+
+        optimized = worker.get_ocr_regions(
+            image,
+            page_region=None,
+            page_already_checked=True,
+        )
+
+        assert optimized == baseline == [(12, 18, 80, 40)]
+        worker.detect_manga_page_region.assert_not_called()
+        worker.detect_text_dense_regions.assert_called_once_with(image)
+    finally:
+        worker.cleanup()
+
+
+def test_get_ocr_regions_page_already_checked_keeps_manga_off_and_region_mode(qtbot):
+    image = np.zeros((120, 240, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    worker.manga_mode_enabled = False
+    worker.detect_manga_page_region = Mock(side_effect=AssertionError("manga detection must stay off"))
+    worker.detect_text_dense_regions = Mock(return_value=[(12, 18, 80, 40)])
+    try:
+        worker.scan_mode = SCAN_MODE_FULLSCREEN
+        assert worker.get_ocr_regions(image, page_already_checked=True) == [(12, 18, 80, 40)]
+        worker.detect_manga_page_region.assert_not_called()
+
+        worker.scan_mode = SCAN_MODE_REGION
+        assert worker.get_ocr_regions(image, page_already_checked=True) == [(0, 0, 240, 120)]
+        worker.detect_text_dense_regions.assert_called_once_with(image)
+        worker.detect_manga_page_region.assert_not_called()
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize("failure_stage", ["detect", "normalize"])
+def test_fullscreen_manga_page_detection_exception_keeps_existing_fallback(
+    qtbot, monkeypatch, failure_stage
+):
+    image = np.zeros((120, 240, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.manga_mode_enabled = True
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    if failure_stage == "detect":
+        worker.detect_manga_page_region = Mock(side_effect=RuntimeError("detector failed"))
+        worker.normalize_manga_page_region = Mock()
+    else:
+        worker.detect_manga_page_region = Mock(return_value=None)
+        worker.normalize_manga_page_region = Mock(
+            side_effect=RuntimeError("normalizer failed")
+        )
+    finished = []
+    worker.finished.connect(finished.append)
+    try:
+        worker.run_scan_once()
+
+        worker.detect_manga_page_region.assert_called_once_with(image)
+        if failure_stage == "detect":
+            worker.normalize_manga_page_region.assert_not_called()
+        else:
+            worker.normalize_manga_page_region.assert_called_once_with(image, None)
+        worker.get_ocr_regions.assert_not_called()
+        assert worker.run_ocr_with_best_threshold.call_args.args[3] is None
+        assert finished == [[ ["你好", 10, 12, 40, 16] ]]
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize("manga_mode_enabled", [False, True])
+@pytest.mark.parametrize("render_mode", [
+    REGION_RENDER_BUBBLE,
+    REGION_RENDER_RELIEF,
+    REGION_RENDER_SCREENSHOT,
+])
+@pytest.mark.parametrize("scan_mode", [SCAN_MODE_FULLSCREEN, SCAN_MODE_REGION])
+def test_manga_mode_gates_comic_repair_and_region_bubble_merge(
+    monkeypatch, qtbot, manga_mode_enabled, render_mode, scan_mode
+):
+    image = np.zeros((160, 240, 3), dtype=np.uint8)
+    items = [
+        {"text": "First line", "x": 10, "y": 20, "w": 30, "h": 12},
+        {"text": "Second line", "x": 50, "y": 20, "w": 30, "h": 12},
+    ]
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = scan_mode
+    worker.region_render_mode = render_mode
+    worker.manga_mode_enabled = manga_mode_enabled
+    if scan_mode == SCAN_MODE_REGION:
+        worker.scan_region = (0, 0, image.shape[1], image.shape[0])
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, items))
+    worker.repair_items_with_paired_bubble_ocr = Mock(
+        side_effect=lambda _image, _x, _y, rows: rows
+    )
+    worker.merge_region_bubble_fragments = Mock(
+        side_effect=lambda _image, rows, _x, _y: rows
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        expected_repair = manga_mode_enabled and (
+            scan_mode == SCAN_MODE_FULLSCREEN
+            or (scan_mode == SCAN_MODE_REGION and render_mode == REGION_RENDER_BUBBLE)
+        )
+        expected_merge = (
+            manga_mode_enabled
+            and scan_mode == SCAN_MODE_REGION
+            and render_mode == REGION_RENDER_BUBBLE
+        )
+        assert worker.repair_items_with_paired_bubble_ocr.called is expected_repair
+        assert worker.merge_region_bubble_fragments.called is expected_merge
+    finally:
+        worker.cleanup()
+
+
 def test_manga_visual_rescue_gate_detects_fragments_but_keeps_reasonable_text(qtbot):
     worker = OCRWorker()
     image = np.zeros((4096, 2809, 3), dtype=np.uint8)
@@ -607,6 +817,219 @@ def test_manga_adaptive_refine_keeps_baseline_when_candidate_is_weaker(qtbot):
         worker.cleanup()
 
 
+@pytest.mark.parametrize("offset", [(0, 0), (-150, -200)])
+def test_manga_adaptive_refine_does_not_replace_two_regions_with_one_box(qtbot, offset):
+    worker = OCRWorker()
+    image = np.zeros((400, 300, 3), dtype=np.uint8)
+    ox, oy = offset
+    baseline = [
+        {"text": "あ", "x": 100 + ox, "y": 100 + oy, "w": 20, "h": 100},
+        {"text": "い", "x": 100 + ox, "y": 201 + oy, "w": 20, "h": 10},
+    ]
+    candidate = {
+        "text": "あいうえおか", "x": 95 + ox, "y": 95 + oy,
+        "w": 30, "h": 115, "confidence": 1.0,
+    }
+
+    def run_ocr(_img, _ox, _oy, regions, _thresholds, orientations, **_kwargs):
+        # The simulated candidate fits inside the actual tall crop; the other
+        # crop returns no text, as it cannot contain this entire rectangle.
+        if orientations == [90, 270]:
+            assert regions == [(90, 90, 40, 120)]
+            return 100, [candidate]
+        return 100, []
+
+    worker.run_ocr_with_best_threshold = Mock(side_effect=run_ocr)
+    try:
+        assert worker.score_ocr_items([candidate])[0] > worker.score_ocr_items(baseline)[0]
+        assert worker.refine_manga_ocr_items(image, baseline, 100, ox, oy) == baseline
+        assert worker.run_ocr_with_best_threshold.call_count == 2
+    finally:
+        worker.cleanup()
+
+
+def test_manga_adaptive_refine_rejects_two_candidates_for_one_baseline(qtbot):
+    worker = OCRWorker()
+    image = np.zeros((300, 300, 3), dtype=np.uint8)
+    baseline = [
+        {"text": "あいうえお", "x": 100, "y": 100, "w": 20, "h": 20},
+        {"text": "かきくけこ", "x": 280, "y": 280, "w": 20, "h": 20},
+    ]
+    candidates = {
+        "tall": {
+            "text": "あいうえおか", "x": 100, "y": 100, "w": 20, "h": 120,
+            "confidence": 1.0,
+        },
+        "horizontal": {
+            "text": "あいうえおか", "x": 100, "y": 100, "w": 120, "h": 20,
+            "confidence": 1.0,
+        },
+    }
+    worker.build_manga_adaptive_regions = Mock(
+        return_value=[(80, 90, 60, 150), (90, 80, 160, 60)]
+    )
+
+    def run_ocr(_img, _ox, _oy, regions, _thresholds, orientations, **_kwargs):
+        if orientations == [90, 270]:
+            assert regions == [(80, 90, 60, 150)]
+            return 100, [candidates["tall"]]
+        assert orientations == [0]
+        assert regions == [(90, 80, 160, 60)]
+        return 100, [candidates["horizontal"]]
+
+    worker.run_ocr_with_best_threshold = Mock(side_effect=run_ocr)
+
+    def coverage(base, candidate):
+        overlap_x = max(
+            0,
+            min(base["x"] + base["w"], candidate["x"] + candidate["w"])
+            - max(base["x"], candidate["x"]),
+        )
+        overlap_y = max(
+            0,
+            min(base["y"] + base["h"], candidate["y"] + candidate["h"])
+            - max(base["y"], candidate["y"]),
+        )
+        return overlap_x * overlap_y / (base["w"] * base["h"])
+
+    try:
+        assert worker.item_center_in_region(candidates["tall"], (80, 90, 60, 150))
+        assert not worker.item_center_in_region(candidates["tall"], (90, 80, 160, 60))
+        assert worker.item_center_in_region(candidates["horizontal"], (90, 80, 160, 60))
+        assert not worker.item_center_in_region(candidates["horizontal"], (80, 90, 60, 150))
+        for candidate in candidates.values():
+            assert coverage(baseline[0], candidate) >= 0.80
+            assert worker.score_ocr_items([candidate])[0] >= (
+                worker.score_ocr_items([baseline[0]])[0]
+                + workers_module.MANGA_ADAPTIVE_SCORE_MARGIN
+            )
+        assert worker.refine_manga_ocr_items(image, baseline, 100) == baseline
+        assert worker.run_ocr_with_best_threshold.call_count == 2
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize("first_confidence, second_confidence", [(None, 1.0), (0.2, 90)])
+def test_manga_adaptive_refine_deduplicates_same_candidate_from_orientations(
+    qtbot, first_confidence, second_confidence
+):
+    worker = OCRWorker()
+    image = np.zeros((300, 300, 3), dtype=np.uint8)
+    baseline = [
+        {"text": "あいうえお", "x": 100, "y": 100, "w": 20, "h": 20},
+        {"text": "かきくけこ", "x": 280, "y": 280, "w": 20, "h": 20},
+    ]
+    candidate = {
+        "text": "あいうえおか", "x": 100, "y": 100, "w": 20, "h": 20,
+        "confidence": 1.0,
+    }
+    regions = [(80, 90, 60, 150), (90, 80, 160, 60)]
+    worker.build_manga_adaptive_regions = Mock(return_value=regions)
+
+    def run_ocr(_img, _ox, _oy, crop_regions, _thresholds, orientations, **_kwargs):
+        if orientations == [90, 270]:
+            assert crop_regions == [regions[0]]
+            confidence = first_confidence
+        else:
+            assert orientations == [0]
+            assert crop_regions == [regions[1]]
+            confidence = second_confidence
+        return 100, [dict(candidate, confidence=confidence)]
+
+    worker.run_ocr_with_best_threshold = Mock(side_effect=run_ocr)
+    try:
+        result = worker.refine_manga_ocr_items(image, baseline, 100)
+
+        assert len(result) == 2
+        assert sum(item["text"] == candidate["text"] for item in result) == 1
+        matched = next(item for item in result if item["text"] == candidate["text"])
+        assert workers_module.normalize_ocr_confidence(matched.get("confidence")) == (
+            workers_module.normalize_ocr_confidence(second_confidence)
+        )
+        assert any(
+            item["text"] == baseline[1]["text"]
+            and (item["x"], item["y"], item["w"], item["h"])
+            == (baseline[1]["x"], baseline[1]["y"], baseline[1]["w"], baseline[1]["h"])
+            for item in result
+        )
+        assert worker.run_ocr_with_best_threshold.call_count == 2
+    finally:
+        worker.cleanup()
+
+
+def test_manga_adaptive_refine_global_guard_checks_baselines_outside_crop(qtbot):
+    worker = OCRWorker()
+    image = np.zeros((300, 300, 3), dtype=np.uint8)
+    baseline = [
+        {"text": "あいうえお", "x": 100, "y": 100, "w": 20, "h": 20},
+        {"text": "かきくけこ", "x": 180, "y": 100, "w": 20, "h": 20},
+    ]
+    candidate = {
+        "text": "あいうえおか", "x": 90, "y": 100, "w": 120, "h": 20,
+        "confidence": 1.0,
+    }
+    crop = (80, 80, 100, 100)
+    worker.build_manga_adaptive_regions = Mock(return_value=[crop])
+    worker.run_ocr_with_best_threshold = Mock(
+        return_value=(100, [candidate])
+    )
+    try:
+        assert worker.item_center_in_region(baseline[0], crop)
+        assert not worker.item_center_in_region(baseline[1], crop)
+        assert worker.item_center_in_region(candidate, crop)
+        assert all(
+            candidate["x"] <= item["x"]
+            and candidate["y"] <= item["y"]
+            and candidate["x"] + candidate["w"] >= item["x"] + item["w"]
+            and candidate["y"] + candidate["h"] >= item["y"] + item["h"]
+            for item in baseline
+        )
+        assert worker.score_ocr_items([candidate])[0] >= (
+            worker.score_ocr_items([baseline[0]])[0]
+            + workers_module.MANGA_ADAPTIVE_SCORE_MARGIN
+        )
+        assert worker.refine_manga_ocr_items(image, baseline, 100) == baseline
+        worker.run_ocr_with_best_threshold.assert_called_once()
+    finally:
+        worker.cleanup()
+
+
+def test_manga_adaptive_refine_keeps_unmatched_local_candidate(qtbot):
+    worker = OCRWorker()
+    image = np.zeros((400, 400, 3), dtype=np.uint8)
+    baseline = [
+        {"text": "あいうえお", "x": 50, "y": 50, "w": 20, "h": 20},
+        {"text": "かきくけこ", "x": 150, "y": 50, "w": 20, "h": 20},
+    ]
+    candidates = [
+        {
+            "text": "あいうえおさ", "x": 50, "y": 50, "w": 20, "h": 20,
+            "confidence": 1.0,
+        },
+        {
+            "text": "かきくけこし", "x": 150, "y": 50, "w": 20, "h": 20,
+            "confidence": 1.0,
+        },
+        {
+            "text": "すせそ", "x": 250, "y": 50, "w": 20, "h": 20,
+            "confidence": 1.0,
+        },
+    ]
+    region = (20, 20, 320, 100)
+    worker.build_manga_adaptive_regions = Mock(return_value=[region])
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, candidates))
+    try:
+        assert all(worker.item_center_in_region(item, region) for item in candidates)
+        assert worker.score_ocr_items(candidates)[0] >= (
+            worker.score_ocr_items(baseline)[0]
+            + workers_module.MANGA_ADAPTIVE_SCORE_MARGIN
+        )
+        assert worker.refine_manga_ocr_items(image, baseline, 100) == candidates
+        assert worker.run_ocr_with_best_threshold.call_count == 1
+    finally:
+        worker.cleanup()
+
+
 def test_manga_adaptive_refine_rejects_partial_candidate(qtbot):
     worker = OCRWorker()
     image = np.zeros((1000, 800, 3), dtype=np.uint8)
@@ -681,6 +1104,189 @@ def test_manga_adaptive_refine_rejects_unrelated_longer_candidate(qtbot):
     )
     try:
         assert worker.refine_manga_ocr_items(image, baseline, 100) == baseline
+    finally:
+        worker.cleanup()
+
+
+def test_manga_cluster_refine_uses_color_crop_and_merges_vertical_columns(qtbot):
+    worker = OCRWorker()
+    image = np.full((1187, 970, 3), (19, 83, 147), dtype=np.uint8)
+    fragments = [
+        {"text": "ろ間", "x": 234, "y": 430, "w": 41, "h": 16},
+        {"text": "一を", "x": 244, "y": 449, "w": 53, "h": 17},
+        {"text": "同れ", "x": 258, "y": 486, "w": 68, "h": 18},
+        {"text": "い実", "x": 236, "y": 542, "w": 47, "h": 16},
+        {"text": "仲く", "x": 241, "y": 560, "w": 58, "h": 17},
+        {"text": "な言", "x": 234, "y": 579, "w": 52, "h": 18},
+        {"text": "早を真さば", "x": 248, "y": 597, "w": 41, "h": 16},
+        {"text": "保留する段落", "x": 700, "y": 700, "w": 42, "h": 180},
+    ]
+    lines = [
+        ("さあ真実を言わなければい / 一", 79, 79, 19, 234),
+        ("仲間と同じ道を辿るぞ。", 54, 79, 19, 192),
+        ("早くしろ。", 28, 79, 19, 81),
+    ]
+
+    class WindowsBackend:
+        name = "windows"
+
+        def __init__(self):
+            self.calls = []
+
+        def recognize(self, crop):
+            self.calls.append((crop.shape, tuple(int(value) for value in crop[0, 0])))
+            return OCRResult(
+                "windows",
+                tuple(
+                    SimpleNamespace(
+                        text=text,
+                        box=SimpleNamespace(x=x, y=y, width=width, height=height),
+                        confidence=0.9,
+                    )
+                    for text, x, y, width, height in lines
+                ),
+            )
+
+    backend = WindowsBackend()
+    worker.ocr_backends = [backend]
+    worker.build_manga_adaptive_regions = Mock(return_value=[])
+    try:
+        refined = worker.refine_manga_ocr_items(image, fragments, 100)
+
+        assert backend.calls == [((329, 156, 3), (19, 83, 147))]
+        assert len(refined) == 2
+        assert any("さあ真実" in item["text"] and item["h"] > item["w"] for item in refined)
+        assert any("保留する段落" in item["text"] for item in refined)
+    finally:
+        worker.cleanup()
+
+
+def test_fullscreen_scan_rescues_fragment_cluster_before_adaptive_refine(qtbot):
+    worker = OCRWorker()
+    image = np.zeros((1187, 970, 3), dtype=np.uint8)
+    fragments = [
+        {"text": "ろ間", "x": 234, "y": 430, "w": 41, "h": 16},
+        {"text": "一を", "x": 244, "y": 449, "w": 53, "h": 17},
+        {"text": "同れ", "x": 258, "y": 486, "w": 68, "h": 18},
+        {"text": "い実", "x": 236, "y": 542, "w": 47, "h": 16},
+        {"text": "仲く", "x": 241, "y": 560, "w": 58, "h": 17},
+        {"text": "な言", "x": 234, "y": 579, "w": 52, "h": 18},
+        {"text": "早を真さば", "x": 248, "y": 597, "w": 41, "h": 16},
+    ]
+    unrelated = [
+        {"text": "保留段落", "x": 500 + index * 40, "y": 80 + index * 95, "w": 28, "h": 75}
+        for index in range(10)
+    ]
+
+    class WindowsBackend:
+        name = "windows"
+
+        def __init__(self):
+            self.calls = []
+
+        def recognize(self, crop):
+            self.calls.append(crop.shape)
+            return OCRResult(
+                "windows",
+                tuple(
+                    SimpleNamespace(
+                        text=text,
+                        box=SimpleNamespace(x=x, y=y, width=width, height=height),
+                        confidence=0.9,
+                    )
+                    for text, x, y, width, height in [
+                        ("さあ真実を言わなければい / 一", 79, 79, 19, 234),
+                        ("仲間と同じ道を辿るぞ。", 54, 79, 19, 192),
+                        ("早くしろ。", 28, 79, 19, 81),
+                    ]
+                ),
+            )
+
+    backend = WindowsBackend()
+    worker.ocr_backends = [backend]
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.capture_scan_area = lambda: (image, 0, 0)
+    worker.detect_manga_page_region = lambda _image: (0, 0, 970, 1187)
+    worker.normalize_manga_page_region = lambda _image, region: region
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, fragments + unrelated))
+    worker.build_manga_adaptive_regions = Mock(side_effect=AssertionError("cluster rescue must run first"))
+    worker.has_any_multimodal_ai = lambda: False
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "mock"
+    worker.google_ocr_enabled = False
+    worker.trigger_background_threshold_refresh = lambda *args, **kwargs: None
+    worker.build_local_manga_crop_batches = lambda *args, **kwargs: None
+    worker.translate_items_with_ai_and_providers = lambda texts, *_args, **_kwargs: (
+        ["MOCK"] * len(texts), ["mock"] * len(texts)
+    )
+    worker.translate_items_in_batches_with_providers = lambda texts, *args, **kwargs: (
+        ["MOCK"] * len(texts), ["mock"] * len(texts)
+    )
+    worker.translate_text_preferred_with_provider = lambda _text: ("MOCK", "mock")
+    worker.get_best_known_translation = lambda _text: (None, None)
+    try:
+        worker.run_scan_once()
+
+        assert len(backend.calls) == 1
+        assert backend.calls[0] == (329, 156, 3)
+        worker.build_manga_adaptive_regions.assert_not_called()
+        assert worker.last_combined_text.count("\n") + 1 == 11
+    finally:
+        worker.cleanup()
+
+
+def test_manga_fragment_cluster_rejects_normal_horizontal_rows(qtbot):
+    worker = OCRWorker()
+    subtitles = [
+        {"text": "水平字幕", "x": 80 + index * 58, "y": 850, "w": 52, "h": 15}
+        for index in range(6)
+    ]
+    try:
+        assert worker.build_manga_fragment_clusters(subtitles, 970, 1187) == []
+    finally:
+        worker.cleanup()
+
+
+def test_manga_cluster_refine_rejects_unrelated_multiset_overlap(qtbot):
+    worker = OCRWorker()
+    image = np.zeros((1187, 970, 3), dtype=np.uint8)
+    fragments = [
+        {"text": text, "x": x, "y": y, "w": width, "h": height}
+        for text, x, y, width, height in [
+            ("ろ間", 234, 430, 41, 16),
+            ("一を", 244, 449, 53, 17),
+            ("同れ", 258, 486, 68, 18),
+            ("電腦", 236, 542, 47, 16),
+            ("程式", 241, 560, 58, 17),
+            ("遊戲", 234, 579, 52, 18),
+            ("角色", 248, 597, 41, 16),
+        ]
+    ]
+
+    class WindowsBackend:
+        name = "windows"
+
+        def recognize(self, _crop):
+            return OCRResult(
+                "windows",
+                tuple(
+                    SimpleNamespace(
+                        text=text,
+                        box=SimpleNamespace(x=x, y=y, width=width, height=height),
+                        confidence=0.9,
+                    )
+                    for text, x, y, width, height in [
+                        ("さあ真実を言わなければい / 一", 79, 79, 19, 234),
+                        ("仲間と同じ道を辿るぞ。", 54, 79, 19, 192),
+                        ("早くしろ。", 28, 79, 19, 81),
+                    ]
+                ),
+            )
+
+    worker.ocr_backends = [WindowsBackend()]
+    worker.build_manga_adaptive_regions = Mock(return_value=[])
+    try:
+        assert worker.refine_manga_ocr_items(image, fragments, 100) == fragments
     finally:
         worker.cleanup()
 
@@ -1403,6 +2009,8 @@ def test_scan_trace_uses_actual_fallback_provider(monkeypatch, qtbot):
     worker.translate_items_with_ai_and_providers = Mock(
         return_value=(["你好"], ["google"])
     )
+    status_messages = []
+    worker.status_msg.connect(status_messages.append)
     monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
 
     try:
@@ -1415,6 +2023,9 @@ def test_scan_trace_uses_actual_fallback_provider(monkeypatch, qtbot):
         assert event.outcome is ScanOutcome.FALLBACK
         assert event.provider == "google"
         assert event.fallback_reason == "translation_provider_fallback"
+        assert status_messages[-1] == worker._scan_status_text(
+            "worker.status.translation_provider_fallback"
+        )
     finally:
         worker.cleanup()
 
@@ -1537,6 +2148,271 @@ class TooManyRequests(Exception):
     pass
 
 
+class RateLimitError(Exception):
+    pass
+
+
+def _configure_screenshot_failure_worker(worker, image, provider="google"):
+    worker.ocr_backends = []
+    worker.google_ocr_enabled = False
+    worker.auto_threshold_enabled = False
+    worker.scan_mode = SCAN_MODE_REGION
+    worker.region_render_mode = REGION_RENDER_SCREENSHOT
+    worker.capture_scan_area = lambda: (image, 7, 11)
+    worker.has_any_multimodal_ai = lambda: False
+    worker.has_ai_text_provider = lambda: provider != "google"
+    worker.get_current_ai_provider = lambda: provider
+    worker.build_screenshot_text_hint = lambda _image: "hint"
+
+
+def test_screenshot_direct_google_rate_limit_uses_localized_status(monkeypatch, qtbot):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(worker, np.zeros((80, 160, 3), dtype=np.uint8))
+    worker.translation_target_lang = "en"
+    worker.translate_text_preferred_with_provider = Mock(
+        side_effect=TooManyRequests("provider detail")
+    )
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert statuses[-1] == worker._scan_status_text(
+            "worker.status.translation_rate_limited"
+        )
+        assert "TooManyRequests" not in statuses[-1]
+        assert "截圖翻譯失敗" not in statuses[-1]
+        assert rate_limits == [(0, "google", False)]
+    finally:
+        worker.cleanup()
+
+
+def test_local_vision_screenshot_text_fallback_attributes_google_rate_limit(
+    monkeypatch, qtbot
+):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(
+        worker,
+        np.zeros((80, 160, 3), dtype=np.uint8),
+        provider="local_multimodal",
+    )
+    worker.has_any_multimodal_ai = lambda: True
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "local_multimodal"
+    worker.build_ai_image_parts = lambda _image: [{"inline_data": {"data": "ignored"}}]
+    worker.translate_screenshot_gemma = Mock(side_effect=RuntimeError("vision failed"))
+    worker.translate_text_preferred_with_provider = Mock(
+        side_effect=TooManyRequests("google limited")
+    )
+    worker.translation_target_lang = "en"
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert statuses[-1] == worker._scan_status_text(
+            "worker.status.translation_rate_limited"
+        )
+        assert rate_limits == [(0, "google", False)]
+    finally:
+        worker.cleanup()
+
+
+def test_local_vision_primary_rate_limit_is_not_misattributed_to_google(
+    monkeypatch, qtbot
+):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(
+        worker,
+        np.zeros((80, 160, 3), dtype=np.uint8),
+        provider="local_multimodal",
+    )
+    worker.has_any_multimodal_ai = lambda: True
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "local_multimodal"
+    worker.build_screenshot_text_hint = lambda _image: ""
+    worker.build_ai_image_parts = lambda _image: [{"inline_data": {"data": "ignored"}}]
+    worker.translate_screenshot_gemma = Mock(
+        side_effect=TooManyRequests("local vision request failed")
+    )
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert statuses[-1] == worker._scan_status_text(
+            "worker.status.screenshot_failed", error="TooManyRequests"
+        )
+        assert rate_limits == []
+    finally:
+        worker.cleanup()
+
+
+def test_screenshot_text_route_ai_to_google_fallback_emits_google_limit(
+    monkeypatch, qtbot
+):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(
+        worker, np.zeros((80, 160, 3), dtype=np.uint8), provider="openai"
+    )
+    worker.translate_text_preferred_with_provider = Mock(
+        side_effect=workers_module.TranslationOrchestrationError(
+            "translation_fallback_failed",
+            fallback_exception="TooManyRequests",
+        )
+    )
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert statuses[-1] == worker._scan_status_text(
+            "worker.status.translation_rate_limited"
+        )
+        assert rate_limits == [(0, "google", False)]
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [RateLimitError("limited"), RuntimeError("unavailable")],
+    ids=["non-google-429", "generic-error"],
+)
+def test_screenshot_direct_non_google_or_generic_error_keeps_screenshot_status(
+    monkeypatch, qtbot, failure
+):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(
+        worker, np.zeros((80, 160, 3), dtype=np.uint8), provider="openai"
+    )
+    worker.translation_target_lang = "en"
+    worker.translate_text_preferred_with_provider = Mock(side_effect=failure)
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert statuses[-1] == worker._scan_status_text(
+            "worker.status.screenshot_failed", error=type(failure).__name__
+        )
+        assert statuses[-1] != worker._scan_status_text(
+            "worker.status.translation_rate_limited"
+        )
+        assert rate_limits == []
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("fallback_error", "provider", "expected_key", "expected_error"),
+    [
+        (
+            workers_module.TranslationOrchestrationError(
+                "translation_fallback_failed", fallback_exception="TooManyRequests"
+            ),
+            "openai",
+            "worker.status.translation_rate_limited",
+            None,
+        ),
+        (
+            TooManyRequests("limited"),
+            "openai",
+            "worker.status.screenshot_failed",
+            "RuntimeError",
+        ),
+        (
+            RuntimeError("unavailable"),
+            "openai",
+            "worker.status.screenshot_failed",
+            "RuntimeError",
+        ),
+    ],
+    ids=["google-fallback-rate-limit", "non-google-rate-limit", "generic-fallback-error"],
+)
+def test_screenshot_text_fallback_failure_status_uses_actual_provider(
+    monkeypatch, qtbot, fallback_error, provider, expected_key, expected_error
+):
+    worker = OCRWorker()
+    _configure_screenshot_failure_worker(
+        worker, np.zeros((80, 160, 3), dtype=np.uint8), provider=provider
+    )
+    worker.has_any_multimodal_ai = lambda: True
+    worker.get_current_ai_provider = lambda: provider
+    worker.build_ai_image_parts = lambda _image: [{"inline_data": {"data": "ignored"}}]
+    worker.translate_screenshot_gemma = Mock(side_effect=RuntimeError("vision failed"))
+    worker.translate_text_preferred_with_provider = Mock(side_effect=fallback_error)
+    worker.translation_target_lang = "en"
+    statuses = []
+    rate_limits = []
+    worker.status_msg.connect(statuses.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        if expected_error is None:
+            expected = worker._scan_status_text(expected_key)
+        else:
+            expected = worker._scan_status_text(expected_key, error=expected_error)
+        assert statuses[-1] == expected
+        if expected_key == "worker.status.translation_rate_limited":
+            assert rate_limits == [(0, "google", False)]
+        else:
+            assert rate_limits == []
+        if expected_key == "worker.status.screenshot_failed":
+            assert statuses[-1] != worker._scan_status_text(
+                "worker.status.translation_rate_limited"
+            )
+    finally:
+        worker.cleanup()
+
+
 @pytest.mark.parametrize(
     ("fallback_error", "target_lang", "status_key"),
     [
@@ -1589,8 +2465,14 @@ def test_scan_trace_marks_partial_source_fallback(
     warning_messages = []
     status_messages = []
     finished = []
+    rate_limits = []
     worker.status_msg.connect(status_messages.append)
     worker.finished.connect(finished.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
     monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(workers_module.logger, "warning", lambda *args: warning_messages.append(args))
 
@@ -1610,6 +2492,10 @@ def test_scan_trace_marks_partial_source_fallback(
         assert status_messages[-1] != worker._scan_status_text(
             "worker.status.translation_done"
         )
+        if isinstance(fallback_error, TooManyRequests):
+            assert rate_limits == [(0, "google", True)]
+        else:
+            assert rate_limits == []
         failed_cache_key = (
             worker.detect_source_language("Two"),
             workers_module.normalize_ocr_text("Two"),
@@ -1626,6 +2512,328 @@ def test_scan_trace_marks_partial_source_fallback(
         worker.cleanup()
 
 
+def test_google_batch_rate_limit_still_pauses_when_all_items_use_known_cache(
+    monkeypatch, qtbot
+):
+    image = np.zeros((40, 80, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_region_cache_worker(worker, image)
+    worker.run_ocr_with_best_threshold = Mock(return_value=(
+        100,
+        [
+            {"text": "One", "x": 10, "y": 12, "w": 40, "h": 16},
+            {"text": "Two", "x": 10, "y": 32, "w": 40, "h": 16},
+        ],
+    ))
+    worker.translate_text_batch_with_provider = Mock(
+        side_effect=TooManyRequests("Google batch limited")
+    )
+    worker.translate_items_with_ai_and_providers = Mock(
+        side_effect=lambda texts, _parts, _items: (
+            worker.translate_items_in_batches_with_providers(texts)
+        )
+    )
+    worker.get_best_known_translation = Mock(
+        side_effect=[("Known one", "google"), ("Known two", "google")]
+    )
+    worker.should_replace_provider = Mock(return_value=False)
+    worker.translate_text_preferred_with_provider = Mock(
+        side_effect=AssertionError("known translations must be retained")
+    )
+    worker.translation_target_lang = "en"
+    finished, rate_limits = [], []
+    worker.finished.connect(finished.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert finished == [[
+            ["Known one", 10, 12, 40, 16],
+            ["Known two", 10, 32, 40, 16],
+        ]]
+        assert worker.translate_text_batch_with_provider.call_count >= 1
+        worker.translate_text_preferred_with_provider.assert_not_called()
+        assert rate_limits == [(0, "google", True)]
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("requested_provider", "error", "expected_google_limit"),
+    [
+        ("openai", TooManyRequests("AI primary limited"), False),
+        (
+            "openai",
+            workers_module.TranslationOrchestrationError(
+                "translation_fallback_failed",
+                fallback_exception="TooManyRequests",
+            ),
+            True,
+        ),
+        ("google", TooManyRequests("Google limited"), True),
+    ],
+    ids=["ai-primary-429", "google-fallback-429", "google-batch-429"],
+)
+def test_batch_rate_limit_tracks_only_google_failure(
+    requested_provider, error, expected_google_limit
+):
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: requested_provider != "google"
+    worker.get_current_ai_provider = lambda: requested_provider
+    worker.translate_text_batch_with_provider = Mock(side_effect=error)
+
+    translated, providers = worker.translate_items_in_batches_with_providers(["Hello"])
+
+    assert translated == [None]
+    assert providers == [None]
+    assert worker._last_batch_google_rate_limited is expected_google_limit
+    worker.translate_text_batch_with_provider.assert_called_once_with(["Hello"])
+    worker.cleanup()
+
+
+def test_ai_primary_to_google_batch_fallback_rate_limit_is_attributed_to_google():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: True
+    worker.get_current_ai_provider = lambda: "openai"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    worker.translate_text_gemma_with_provider = Mock(
+        side_effect=ValueError("primary unavailable")
+    )
+    worker.translate_text_google_batch = Mock(
+        side_effect=TooManyRequests("Google fallback limited")
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(["Hello"])
+
+    assert translated == [None]
+    assert providers == [None]
+    worker.translate_text_gemma_with_provider.assert_called_once()
+    worker.translate_text_google_batch.assert_called_once_with(["Hello"])
+    assert worker._last_batch_google_rate_limited is True
+    worker.cleanup()
+
+
+def test_google_batch_http_status_429_keeps_rate_limit_semantics():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    worker.translate_text_google_batch = Mock(
+        side_effect=workers_module.error.HTTPError(
+            "https://example.invalid", 429, "limited", None, None
+        )
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(["Hello"])
+
+    assert translated == [None]
+    assert providers == [None]
+    worker.translate_text_google_batch.assert_called_once_with(["Hello"])
+    assert worker._last_batch_google_rate_limited is True
+    worker.cleanup()
+
+
+def test_google_batch_non_429_error_keeps_original_exception():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    failure = RuntimeError("non-rate-limit failure")
+    worker.translate_text_google_batch = Mock(side_effect=failure)
+
+    with pytest.raises(RuntimeError) as raised:
+        worker.translate_text_batch_with_provider(["Hello"])
+
+    assert raised.value is failure
+    worker.cleanup()
+
+
+def test_batch_rate_limit_retains_successful_items_from_other_batches():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker.translate_text_batch_with_provider = Mock(
+        side_effect=[
+            (["Second translated"], "google"),
+            TooManyRequests("Google batch limited"),
+        ]
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(
+        ["Second", "First"], batch_size=1
+    )
+
+    assert translated == ["Second translated", None]
+    assert providers == ["google", None]
+    assert worker._last_batch_google_rate_limited is True
+    worker.cleanup()
+
+
+def test_google_rate_limit_stops_later_google_batches_and_preserves_prior_success():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    worker.translate_text_google_batch = Mock(
+        side_effect=[
+            ["The first translation is ready."],
+            TooManyRequests("Google batch limited"),
+        ]
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(
+        ["東京駅", "公園に行きます", "猫が好きです"], batch_size=1
+    )
+
+    assert translated == ["The first translation is ready.", None, None]
+    assert providers == ["google", None, None]
+    assert worker.translate_text_google_batch.call_count == 2
+    assert worker._last_batch_google_rate_limited is True
+    assert worker._google_rate_limited_scan is True
+    worker.cleanup()
+
+
+def test_google_rate_limit_still_allows_later_ai_batches_without_google_fallback():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: True
+    worker.get_current_ai_provider = lambda: "gemma"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    worker.translate_text_gemma_with_provider = Mock(
+        side_effect=[ValueError("primary unavailable"), ("AI result", "gemma")]
+    )
+    worker.translate_text_google_batch = Mock(
+        side_effect=TooManyRequests("Google batch limited")
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(
+        ["First", "Second"], batch_size=1
+    )
+
+    assert translated == [None, "AI result"]
+    assert providers == [None, "gemma"]
+    assert worker.translate_text_google_batch.call_count == 1
+    assert worker.translate_text_gemma_with_provider.call_count == 2
+    assert worker._last_batch_google_rate_limited is True
+    worker.cleanup()
+
+
+def test_local_google_queue_busy_blocks_repeated_google_fallback_without_429_signal():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._get_persistent_translation_result = Mock(return_value=None)
+    worker.translate_text_google_batch = Mock(
+        side_effect=GoogleTranslationQueueBusyError("local queue full")
+    )
+
+    with pytest.raises(GoogleTranslationQueueBusyError):
+        worker.translate_text_batch_with_provider(["Hello"])
+
+    assert worker._google_translation_busy_scan is True
+    assert worker._google_rate_limited_scan is False
+    assert worker._is_rate_limit_error(
+        GoogleTranslationQueueBusyError("local queue full")
+    ) is False
+    worker._translate_text_google_result = Mock(
+        side_effect=AssertionError("busy scan must not retry Google")
+    )
+    with pytest.raises(ValueError, match="translation_provider_unavailable"):
+        worker.translate_text_preferred_with_provider("Hello")
+    worker._translate_text_google_result.assert_not_called()
+    worker.cleanup()
+
+
+def test_google_translation_cancelled_is_converted_at_worker_boundaries():
+    worker = OCRWorker()
+    worker._translate_text_preferred_result = Mock(side_effect=TranslationCancelled())
+    with pytest.raises(LocalRequestCancelled, match="scan_cancelled"):
+        worker.translate_text_preferred_with_provider("Hello")
+
+    worker.translate_text_batch_with_provider = Mock(side_effect=TranslationCancelled())
+    with pytest.raises(LocalRequestCancelled, match="scan_cancelled"):
+        worker.translate_items_in_batches_with_providers(["Hello"], batch_size=1)
+    worker.translate_text_batch_with_provider.assert_called_once_with(["Hello"])
+    worker.cleanup()
+
+
+def test_google_rate_limit_keeps_persistent_batch_hits_in_same_scan():
+    worker = OCRWorker()
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._is_usable_text_fallback = lambda _source, _translated: True
+    persistent = {}
+    worker._get_persistent_translation_result = lambda _key, source: persistent.get(source)
+    worker._remember_persistent_translation_result = (
+        lambda _key, result, _requested, source: persistent.__setitem__(source, result)
+    )
+    worker.translate_text_google_batch = Mock(
+        side_effect=[
+            ["你好"],
+            TooManyRequests("Google batch limited"),
+        ]
+    )
+
+    translated, providers = worker.translate_items_in_batches_with_providers(
+        ["Hello", "World", "Hello"], batch_size=1
+    )
+
+    assert translated == ["你好", None, "你好"]
+    assert providers == ["google", None, "google"]
+    assert worker.translate_text_google_batch.call_count == 2
+    assert worker._google_rate_limited_scan is True
+    worker.cleanup()
+
+
+def test_google_rate_limit_keeps_persistent_single_translation_hit():
+    worker = OCRWorker()
+    worker.provider_chain = ("gemma", "google")
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "google"
+    worker._google_rate_limited_scan = True
+    cached = TranslationResult(text="你好", provider="google")
+    worker._get_persistent_translation_result = Mock(return_value=cached)
+    worker._translate_text_google_result = Mock(
+        side_effect=AssertionError("a persistent cache hit must not request Google")
+    )
+
+    result = worker.translate_text_preferred_with_provider("Hello")
+
+    assert result == ("你好", "google")
+    worker._get_persistent_translation_result.assert_called_once()
+    worker._translate_text_google_result.assert_not_called()
+    worker.cleanup()
+
+
+def test_google_persistent_cache_remains_blocked_when_provider_chain_excludes_google():
+    worker = OCRWorker()
+    worker.provider_chain = ("gemma",)
+    worker.has_ai_text_provider = lambda: False
+    worker.get_current_ai_provider = lambda: "gemma"
+    worker._google_rate_limited_scan = True
+    worker._get_persistent_translation_result = Mock(
+        return_value=TranslationResult(text="你好", provider="google")
+    )
+    worker._translate_text_google_result = Mock(
+        side_effect=AssertionError("Google is outside the configured provider route")
+    )
+    worker.translate_text_google_batch = Mock(
+        side_effect=AssertionError("Google is outside the configured provider route")
+    )
+
+    with pytest.raises(ValueError, match="translation_provider_unavailable"):
+        worker.translate_text_preferred_with_provider("Hello")
+    assert worker.translate_text_batch_with_provider(["Hello"]) == ([], "")
+    worker._translate_text_google_result.assert_not_called()
+    worker.translate_text_google_batch.assert_not_called()
+    worker.cleanup()
+
+
 def test_preferred_ai_google_fallback_rate_limit_reports_actual_provider(monkeypatch, qtbot):
     worker = OCRWorker()
     _configure_region_cache_worker(worker, np.zeros((40, 80, 3), dtype=np.uint8))
@@ -1636,15 +2844,21 @@ def test_preferred_ai_google_fallback_rate_limit_reports_actual_provider(monkeyp
     worker._get_persistent_translation_result = Mock(return_value=None)
     worker._translate_text_gemma_result = Mock(side_effect=ValueError("primary unavailable"))
     worker._translate_text_google_result = Mock(side_effect=TooManyRequests("rate limited"))
-    statuses, finished = [], []
+    statuses, finished, rate_limits = [], [], []
     worker.status_msg.connect(statuses.append)
     worker.finished.connect(finished.append)
+    worker.scan_provider_rate_limited.connect(
+        lambda generation, provider, had_translation: rate_limits.append(
+            (generation, provider, had_translation)
+        )
+    )
     monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
     try:
         worker.run_scan_once()
         worker._translate_text_gemma_result.assert_called_once_with("Hello")
         worker._translate_text_google_result.assert_called_once_with("Hello")
         assert statuses[-1] == worker._scan_status_text("worker.status.translation_rate_limited")
+        assert rate_limits == [(0, "google", False)]
         assert finished[0][0][0] == "Hello"
         assert worker.get_preferred_text_entry("Hello") is None
         assert worker.get_hud_memory("Hello") is None
@@ -2146,6 +3360,356 @@ def test_stale_fullscreen_retry_stops_before_later_ocr_phases_and_translation(
         worker.rescue_unreliable_manga_items.assert_not_called()
         worker.translate_items_with_ai_and_providers.assert_not_called()
         assert worker.last_scan_trace.events[-1].outcome is ScanOutcome.CANCELLED
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("scan_mode", "expected_source_count"),
+    [(SCAN_MODE_FULLSCREEN, 1), (SCAN_MODE_REGION, 2)],
+)
+def test_contained_fragment_dedup_is_fullscreen_only_and_works_without_page_region(
+    monkeypatch, qtbot, scan_mode, expected_source_count
+):
+    image = np.full((1007, 643, 3), 255, dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = scan_mode
+    worker.region_render_mode = REGION_RENDER_BUBBLE
+    worker.detect_manga_page_region = lambda _image: None
+    worker.capture_scan_area = lambda: (image, 0, 0)
+    if scan_mode == SCAN_MODE_REGION:
+        worker.set_scan_region((0, 0, image.shape[1], image.shape[0]))
+    full = {
+        "text": "一如果有一帶一著大行李箱的孩子拜託你 ·",
+        "x": 533, "y": 396, "w": 65, "h": 148,
+    }
+    fragment = {"text": ", 子著如", "x": 525, "y": 413, "w": 70, "h": 17}
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, [full, fragment]))
+    translated_sources = []
+    worker.translate_items_with_ai_and_providers = lambda texts, _parts, _items: (
+        translated_sources.extend(texts) or ["譯文"] * len(texts),
+        ["mock"] * len(texts),
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        if scan_mode == SCAN_MODE_FULLSCREEN:
+            assert worker.normalize_manga_page_region(image, None) is None
+            assert translated_sources == [full["text"]]
+            assert worker.last_results == [("譯文", 533, 396, 65, 148)]
+        else:
+            assert len(translated_sources) == expected_source_count
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("page", "partial_region", "recovered"),
+    [
+        (196, (0, 779, 116, 149), {"text": "如果有個孩子繼承遺產", "x": 373, "y": 317, "w": 84, "h": 135}),
+        (199, (202, 647, 452, 321), {"text": "少爺大概是到那邊去了", "x": 344, "y": 104, "w": 43, "h": 115}),
+    ],
+    ids=["circus-page-196", "circus-page-199"],
+)
+def test_fullscreen_empty_single_partial_region_retries_original_full_frame_ocr(
+    monkeypatch, qtbot, page, partial_region, recovered
+):
+    image = np.zeros((1007, 643, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    worker.get_ocr_regions = Mock(return_value=[partial_region])
+    worker.run_ocr_with_best_threshold = Mock(
+        side_effect=[(100, []), (100, [recovered])]
+    )
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    sources = []
+    worker.translate_items_with_ai_and_providers = lambda texts, *_args, **_kwargs: (
+        sources.extend(texts) or ["譯文"] * len(texts), ["mock"] * len(texts)
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        assert worker.run_ocr_with_best_threshold.call_count == 2
+        assert worker.run_ocr_with_best_threshold.call_args_list[0].args[3] == [partial_region]
+        assert worker.run_ocr_with_best_threshold.call_args_list[1].args[3] == [
+            (0, 0, image.shape[1], image.shape[0])
+        ]
+        worker._retry_sparse_fullscreen_ocr.assert_called_once()
+        assert sources == [recovered["text"]]
+        assert worker.last_results == [("譯文", recovered["x"], recovered["y"], recovered["w"], recovered["h"])]
+    finally:
+        worker.cleanup()
+
+
+def test_fullscreen_empty_full_frame_does_not_repeat_as_sparse_retry(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    worker.get_ocr_regions = Mock(return_value=[(0, 0, image.shape[1], image.shape[0])])
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, []))
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.handle_empty = Mock()
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+        assert worker.run_ocr_with_best_threshold.call_args_list[0].args[3] == [
+            (0, 0, image.shape[1], image.shape[0])
+        ]
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    "invalid_region",
+    [(0, 0, 0, 50), (0, 0, -5, 50), (float("nan"), 0, 50, 50)],
+)
+def test_fullscreen_invalid_single_region_does_not_run_sparse_retry(
+    monkeypatch, qtbot, invalid_region
+):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    worker.get_ocr_regions = Mock(return_value=[invalid_region])
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, []))
+    worker._retry_sparse_fullscreen_ocr = Mock(wraps=worker._retry_sparse_fullscreen_ocr)
+    worker.handle_empty = Mock()
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+    try:
+        worker.run_scan_once()
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+    finally:
+        worker.cleanup()
+
+
+def test_fullscreen_nonempty_partial_region_does_not_run_sparse_retry(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    partial = (10, 10, 80, 60)
+    item = {"text": "Recovered", "x": 20, "y": 20, "w": 40, "h": 16}
+    worker.get_ocr_regions = Mock(return_value=[partial])
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, [item]))
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker.run_ocr_with_best_threshold.assert_called_once()
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+    finally:
+        worker.cleanup()
+
+
+def test_fullscreen_partial_page_region_empty_does_not_run_sparse_retry(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    partial = (10, 10, 80, 60)
+    worker.detect_manga_page_region = lambda _image: partial
+    worker.normalize_manga_page_region = lambda _image, region: region
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, []))
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.handle_empty = Mock()
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+        assert all(
+            call.args[3] != [(0, 0, image.shape[1], image.shape[0])]
+            for call in worker.run_ocr_with_best_threshold.call_args_list
+        )
+    finally:
+        worker.cleanup()
+
+
+def test_fullscreen_sparse_spread_retries_missing_half_and_keeps_existing_text(monkeypatch, qtbot):
+    image = np.zeros((913, 1153, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    page = (0, 0, 546, 913)
+    worker.detect_manga_page_region = lambda _image: page
+    original = {"text": "+ 第 20 幕, ∕", "x": 255, "y": 73, "w": 199, "h": 41}
+    preserved = {"text": "勝 第20幕", "x": 159, "y": 73, "w": 295, "h": 42}
+    dialogue = {"text": "換我來救", "x": 640, "y": 562, "w": 20, "h": 89}
+    worker.run_ocr_with_best_threshold = Mock(side_effect=[(100, [original]), (100, [preserved, dialogue])])
+    sources = []
+    worker.translate_items_with_ai_and_providers = lambda texts, *_args, **_kwargs: (
+        sources.extend(texts) or ["譯文"] * len(texts), ["mock"] * len(texts)
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+    try:
+        worker.run_scan_once()
+        assert worker.run_ocr_with_best_threshold.call_args_list[1].args[3] == [(0, 0, 1153, 913)]
+        assert dialogue["text"] in sources
+        assert preserved["text"] in sources
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    "retry_items",
+    [
+        [],
+        [{"text": "別的字", "x": 5, "y": 5, "w": 20, "h": 20}],
+        [{"text": "別的字", "x": 5, "y": 5, "w": 20, "h": 20},
+         {"text": "另一句", "x": 50, "y": 50, "w": 20, "h": 20}],
+        [{"text": "第20幕", "x": 700, "y": 100, "w": 100, "h": 40},
+         {"text": "另一句", "x": 50, "y": 50, "w": 20, "h": 20}],
+    ],
+)
+def test_sparse_spread_retry_preserves_existing_text_when_retry_cannot_match_it(retry_items):
+    worker = OCRWorker()
+    original = [{"text": "第 20 幕", "x": 255, "y": 73, "w": 199, "h": 41}]
+    worker.run_ocr_with_best_threshold = Mock(return_value=(110, retry_items))
+    try:
+        threshold, result = worker._retry_sparse_wide_page_ocr(
+            np.zeros((913, 1153, 3), dtype=np.uint8), 0, 0, 100, original
+        )
+        assert threshold == 100
+        assert result == original
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("shape", "page", "items", "expected"),
+    [
+        ((913, 1153, 3), (0, 0, 546, 913), [{}], True),
+        ((913, 1153, 3), (0, 0, 546, 913), [{}, {}], False),
+        ((913, 1153, 3), (0, 0, 1153, 913), [], False),
+        ((1007, 643, 3), (0, 0, 321, 1007), [], False),
+        ((913, 1153, 3), (0, 0, float("nan"), 913), [], False),
+        ((913, 1153, 3), (0, 0, 546, 0), [], False),
+    ],
+)
+def test_sparse_wide_page_crop_is_narrow_and_validates_geometry(shape, page, items, expected):
+    assert OCRWorker._is_sparse_wide_page_crop(np.zeros(shape, dtype=np.uint8), page, items) is expected
+
+
+def test_fullscreen_empty_multiple_regions_keeps_existing_retry_behavior(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    regions = [(0, 0, 80, 80), (80, 0, 80, 80)]
+    recovered = {"text": "Existing rescue", "x": 20, "y": 20, "w": 50, "h": 16}
+    worker.get_ocr_regions = Mock(return_value=regions)
+    worker.run_ocr_with_best_threshold = Mock(
+        side_effect=[(100, []), (100, [recovered])]
+    )
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker._retry_sparse_fullscreen_ocr.assert_called_once()
+        assert worker.run_ocr_with_best_threshold.call_count == 2
+        assert worker.last_results[0][0] == "你好"
+    finally:
+        worker.cleanup()
+
+
+def test_region_mode_empty_scan_never_uses_fullscreen_sparse_retry(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_REGION
+    worker.set_scan_region((0, 0, image.shape[1], image.shape[0]))
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, []))
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.handle_empty = Mock()
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+    finally:
+        worker.cleanup()
+
+
+def test_stale_fullscreen_empty_partial_region_stops_before_sparse_retry(monkeypatch, qtbot):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    worker = OCRWorker()
+    _configure_text_worker(worker, image)
+    worker.scan_mode = SCAN_MODE_FULLSCREEN
+    worker.detect_manga_page_region = lambda _image: None
+    worker.get_ocr_regions = Mock(return_value=[(20, 20, 80, 40)])
+
+    def invalidate_during_ocr(*_args, **_kwargs):
+        worker.set_scan_generation(2)
+        return 100, []
+
+    worker.run_ocr_with_best_threshold = Mock(side_effect=invalidate_during_ocr)
+    worker._retry_sparse_fullscreen_ocr = Mock(
+        wraps=worker._retry_sparse_fullscreen_ocr
+    )
+    worker.translate_items_with_ai_and_providers = Mock(
+        side_effect=AssertionError("stale retry must not reach translation")
+    )
+    worker.set_scan_generation(1)
+    worker.enqueue_scan_request(1)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        worker.run_ocr_with_best_threshold.assert_called_once()
+        worker._retry_sparse_fullscreen_ocr.assert_not_called()
+        worker.translate_items_with_ai_and_providers.assert_not_called()
     finally:
         worker.cleanup()
 
@@ -3498,6 +5062,44 @@ def test_region_vision_exception_falls_open_to_ocr_translation(monkeypatch, qtbo
             translation_events[-1].fallback_reason
             == "translation_region_vision_failed"
         )
+    finally:
+        worker.cleanup()
+
+
+def test_region_bubble_vision_failure_keeps_far_horizontal_items_for_text_fallback(
+    monkeypatch, qtbot
+):
+    image = np.zeros((80, 160, 3), dtype=np.uint8)
+    provider = SimpleNamespace(
+        interpret_regions=Mock(side_effect=RuntimeError("private output"))
+    )
+    worker = OCRWorker()
+    _configure_region_vision_worker(worker, image, REGION_RENDER_BUBBLE, provider)
+    items = [
+        {"text": "left dialogue", "x": 17, "y": 24, "w": 40, "h": 16},
+        {"text": "right dialogue", "x": 100, "y": 25, "w": 40, "h": 16},
+    ]
+    worker.run_ocr_with_best_threshold = Mock(return_value=(100, items))
+    worker.translate_items_with_ai_and_providers = Mock(
+        return_value=(
+            ["left translation", "right translation"],
+            ["google", "google"],
+        )
+    )
+    finished = []
+    worker.finished.connect(finished.append)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+
+    try:
+        worker.run_scan_once()
+
+        fallback_args = worker.translate_items_with_ai_and_providers.call_args.args
+        assert fallback_args[0] == ["left dialogue", "right dialogue"]
+        assert finished == [[
+            ["left translation", 17, 24, 40, 16],
+            ["right translation", 100, 25, 40, 16],
+        ]]
+        assert worker.last_provider == "google"
     finally:
         worker.cleanup()
 

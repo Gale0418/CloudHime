@@ -17,7 +17,12 @@ from urllib import error, request
 from google_translation_transport import GOOGLE_MAX_INPUT_CHARS, GoogleTranslator
 from translation_orchestrator import TranslationCancelled
 
-from model_catalog import get_model_spec, REGISTRY_DEFAULT_MODEL, REMOTE_TRANSLATION_MODEL_IDS
+from model_catalog import (
+    GOOGLE_FREE_MODEL_IDS,
+    get_model_spec,
+    REGISTRY_DEFAULT_MODEL,
+    REMOTE_TRANSLATION_MODEL_IDS,
+)
 from provider_runtime import CredentialUnavailable, RuntimeCredentialPool
 from translation_contracts import TranslationProvider, TranslationResult
 from knowledge_prompt_context import KnowledgePromptContext
@@ -55,10 +60,6 @@ GEMMA_RATE_LIMIT_WINDOW_SEC = 60
 GEMMA_RATE_LIMIT_MAX_CALLS_BY_MODEL = {
     "gemma-4-26b-a4b-it": 15,
     "gemma-4-31b-it": 15,
-    "gemini-3.6-flash": 15,
-    "gemini-3.5-flash": 15,
-    "gemini-3.1-flash-lite": 15,
-    "gemini-2.5-pro": 15,
 }
 GEMMA_THINKING_LEVEL_MODELS = frozenset({
     "gemma-4-26b-a4b-it",
@@ -175,6 +176,27 @@ def _raise_if_google_cancelled(cancelled: Callable[[], bool] | None) -> None:
         raise TranslationCancelled()
 
 
+def _translate_google_request(
+    translator: GoogleTranslator,
+    text: str,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> str:
+    """Use transport cancellation when supported, preserving legacy doubles."""
+    _raise_if_google_cancelled(cancelled)
+    if isinstance(translator, GoogleTranslator):
+        # Cancellation belongs to this request. The cached translator may be
+        # shared by concurrent scans with independent cancellation state.
+        result = translator.translate(text, cancellation_checker=cancelled)
+    else:
+        setter = getattr(type(translator), "set_cancellation_checker", None)
+        if callable(setter):
+            setter(translator, cancelled)
+        result = translator.translate(text)
+    _raise_if_google_cancelled(cancelled)
+    return result
+
+
 def _split_google_translation_text(text: str) -> list[tuple[str, str]]:
     """Split text into bounded pieces and preserved inter-piece separators."""
     pieces: list[tuple[str, str]] = []
@@ -229,8 +251,9 @@ def _translate_google_bounded(
         raise ValueError("google_request_limit_exceeded")
     if len(text) <= GOOGLE_MAX_INPUT_CHARS:
         _raise_if_google_cancelled(cancelled)
-        translated = translator.translate(text)
-        _raise_if_google_cancelled(cancelled)
+        translated = _translate_google_request(
+            translator, text, cancelled=cancelled
+        )
         if not isinstance(translated, str) or not translated.strip():
             raise GoogleTranslationResultError("empty_google_translation")
         return translated.strip()
@@ -241,8 +264,9 @@ def _translate_google_bounded(
         if not piece.strip():
             continue
         _raise_if_google_cancelled(cancelled)
-        translated = translator.translate(piece.strip())
-        _raise_if_google_cancelled(cancelled)
+        translated = _translate_google_request(
+            translator, piece.strip(), cancelled=cancelled
+        )
         if not isinstance(translated, str) or not translated.strip():
             raise GoogleTranslationResultError("empty_google_translation")
         translated_pieces.append(translated.strip())
@@ -349,11 +373,13 @@ class GoogleTranslationProvider:
         normalized = clean_model_output_multiline(text).strip() if text else ""
         if not normalized:
             return TranslationResult(text="", provider=self.name)
+        _raise_if_google_cancelled(self._cancelled)
         resolved_target = target_lang or self.target_lang
         source_lang = source_lang if source_lang != "auto" else detect_source_language(normalized)
         cache_key = (source_lang, normalized, resolved_target)
         cached = self._get_cached(cache_key)
         if cached is not None:
+            _raise_if_google_cancelled(self._cancelled)
             return TranslationResult(text=str(cached), provider=self.name, from_cache=True)
         translator = self._get_translator(source_lang, resolved_target)
         source_for_translation = apply_dictionary_pre_translation(normalized, self._dictionary)
@@ -362,6 +388,7 @@ class GoogleTranslationProvider:
             source_for_translation,
             cancelled=self._cancelled,
         )
+        _raise_if_google_cancelled(self._cancelled)
         self._remember(cache_key, translated)
         return TranslationResult(text=translated, provider=self.name)
 
@@ -375,6 +402,7 @@ class GoogleTranslationProvider:
         normalized_texts = [clean_model_output(text).strip() if text else "" for text in texts]
         if not normalized_texts or any(not text for text in normalized_texts):
             return []
+        _raise_if_google_cancelled(self._cancelled)
         resolved_target = target_lang or self.target_lang
 
         prepared_texts = [
@@ -387,30 +415,15 @@ class GoogleTranslationProvider:
         if total_input_chars > MAX_GOOGLE_TRANSLATION_INPUT_CHARS:
             raise ValueError("google_input_too_large")
 
-        request_count = 0
-        for _start, batch_source_lang, group_texts, prepared_group_texts in _iter_google_batch_groups(
-            normalized_texts,
-            prepared_texts,
-            source_lang,
-        ):
-            cache_key = (
-                "google-batch",
-                batch_source_lang,
-                tuple(group_texts),
-                resolved_target,
-            )
-            if self._get_cached(cache_key) is not None:
-                continue
-            if len(prepared_group_texts) == 1 and len(prepared_group_texts[0]) > GOOGLE_MAX_INPUT_CHARS:
-                request_count += len(_split_google_translation_text(prepared_group_texts[0]))
-            else:
-                request_count += 1
-            if request_count > MAX_GOOGLE_REQUESTS_PER_OPERATION:
-                raise ValueError("google_request_limit_exceeded")
-
         translated: list[TranslationResult | None] = [None] * len(normalized_texts)
         pending_cache: list[tuple[Any, Any]] = []
-        for sub_start, batch_source_lang, group_texts, prepared_group_texts in _iter_google_batch_groups(
+        request_groups: list[tuple[str, list[str], list[str], Any, dict[str, list[int]]]] = []
+
+        # Resolve exact batch hits first, then reuse individual entries for
+        # partial hits. Deduplicate misses within each source-language group
+        # so repeated OCR lines are sent only once and can be mapped back to
+        # every original position after the response is validated.
+        for group_start, batch_source_lang, group_texts, prepared_group_texts in _iter_google_batch_groups(
             normalized_texts,
             prepared_texts,
             source_lang,
@@ -422,56 +435,141 @@ class GoogleTranslationProvider:
                 resolved_target,
             )
             batch_result = self._get_cached(cache_key)
-            from_cache = batch_result is not None
-            if batch_result is None:
-                translator = self._get_translator(batch_source_lang, resolved_target)
-                if len(prepared_group_texts) == 1 and len(prepared_group_texts[0]) > GOOGLE_MAX_INPUT_CHARS:
-                    try:
-                        batch_result = [
-                            _translate_google_bounded(
-                                translator,
-                                prepared_group_texts[0],
-                                cancelled=self._cancelled,
-                            )
-                        ]
-                    except GoogleTranslationResultError:
+            if batch_result is not None:
+                if not isinstance(batch_result, (list, tuple)) or len(batch_result) != len(group_texts):
+                    return []
+                for item_offset, line in enumerate(batch_result):
+                    if not isinstance(line, str) or not line.strip():
                         return []
+                    translated[group_start + item_offset] = TranslationResult(
+                        text=line,
+                        provider=self.name,
+                        from_cache=True,
+                    )
+                continue
+
+            unique_misses: OrderedDict[str, tuple[str, list[int]]] = OrderedDict()
+            for item_offset, (item, prepared_item) in enumerate(
+                zip(group_texts, prepared_group_texts)
+            ):
+                item_cache_key = (batch_source_lang, item, resolved_target)
+                cached_item = self._get_cached(item_cache_key)
+                original_index = group_start + item_offset
+                if cached_item is not None:
+                    translated[original_index] = TranslationResult(
+                        text=str(cached_item),
+                        provider=self.name,
+                        from_cache=True,
+                    )
+                    continue
+
+                entry = unique_misses.get(item)
+                if entry is None:
+                    unique_misses[item] = (prepared_item, [original_index])
                 else:
-                    _raise_if_google_cancelled(self._cancelled)
-                    combined_translated_raw = translator.translate(
-                        "\n".join(prepared_group_texts)
-                    )
-                    _raise_if_google_cancelled(self._cancelled)
-                    if not isinstance(combined_translated_raw, str):
+                    entry[1].append(original_index)
+
+            if not unique_misses:
+                continue
+
+            unique_texts = list(unique_misses)
+            unique_prepared = [unique_misses[item][0] for item in unique_texts]
+            for _sub_start, sub_source_lang, miss_texts, miss_prepared in _iter_google_batch_groups(
+                unique_texts,
+                unique_prepared,
+                batch_source_lang,
+            ):
+                miss_cache_key = (
+                    "google-batch",
+                    sub_source_lang,
+                    tuple(miss_texts),
+                    resolved_target,
+                )
+                cached_misses = self._get_cached(miss_cache_key)
+                if cached_misses is not None:
+                    if not isinstance(cached_misses, (list, tuple)) or len(cached_misses) != len(miss_texts):
                         return []
-                    combined_translated = combined_translated_raw.strip()
-                    if not combined_translated:
-                        return []
-                    batch_result = split_translated_lines(
-                        combined_translated,
-                        len(group_texts),
+                    for offset, line in enumerate(cached_misses):
+                        if not isinstance(line, str) or not line.strip():
+                            return []
+                        item = miss_texts[offset]
+                        for original_index in unique_misses[item][1]:
+                            translated[original_index] = TranslationResult(
+                                text=line,
+                                provider=self.name,
+                                from_cache=True,
+                            )
+                    continue
+
+                request_groups.append(
+                    (
+                        sub_source_lang,
+                        miss_texts,
+                        miss_prepared,
+                        miss_cache_key,
+                        {item: unique_misses[item][1] for item in miss_texts},
                     )
-                    if len(batch_result) != len(group_texts):
-                        return []
-                pending_cache.append((cache_key, batch_result))
-                for item, line in zip(group_texts, batch_result):
-                    pending_cache.append(
-                        ((batch_source_lang, item, resolved_target), line)
-                    )
+                )
+
+        _raise_if_google_cancelled(self._cancelled)
+        request_count = 0
+        for _batch_source_lang, _group_texts, prepared_group_texts, _cache_key, _index_map in request_groups:
+            if len(prepared_group_texts) == 1 and len(prepared_group_texts[0]) > GOOGLE_MAX_INPUT_CHARS:
+                request_count += len(_split_google_translation_text(prepared_group_texts[0]))
+            else:
+                request_count += 1
+            if request_count > MAX_GOOGLE_REQUESTS_PER_OPERATION:
+                raise ValueError("google_request_limit_exceeded")
+
+        for batch_source_lang, group_texts, prepared_group_texts, cache_key, index_map in request_groups:
+            translator = self._get_translator(batch_source_lang, resolved_target)
+            if len(prepared_group_texts) == 1 and len(prepared_group_texts[0]) > GOOGLE_MAX_INPUT_CHARS:
+                try:
+                    batch_result = [
+                        _translate_google_bounded(
+                            translator,
+                            prepared_group_texts[0],
+                            cancelled=self._cancelled,
+                        )
+                    ]
+                except GoogleTranslationResultError:
+                    return []
+            else:
+                _raise_if_google_cancelled(self._cancelled)
+                combined_translated_raw = _translate_google_request(
+                    translator,
+                    "\n".join(prepared_group_texts),
+                    cancelled=self._cancelled,
+                )
+                if not isinstance(combined_translated_raw, str):
+                    return []
+                combined_translated = combined_translated_raw.strip()
+                if not combined_translated:
+                    return []
+                batch_result = split_translated_lines(
+                    combined_translated,
+                    len(group_texts),
+                )
+                if len(batch_result) != len(group_texts):
+                    return []
 
             if not isinstance(batch_result, (list, tuple)) or len(batch_result) != len(group_texts):
                 return []
-            for item_offset, line in enumerate(batch_result):
+            for item, line in zip(group_texts, batch_result):
                 if not isinstance(line, str) or not line.strip():
                     return []
-                translated[sub_start + item_offset] = TranslationResult(
-                    text=line,
-                    provider=self.name,
-                    from_cache=from_cache,
-                )
+                pending_cache.append(((batch_source_lang, item, resolved_target), line))
+                for original_index in index_map[item]:
+                    translated[original_index] = TranslationResult(
+                        text=line,
+                        provider=self.name,
+                        from_cache=False,
+                    )
+            pending_cache.append((cache_key, list(batch_result)))
 
         if any(item is None for item in translated):
             return []
+        _raise_if_google_cancelled(self._cancelled)
         for cache_key, cache_value in pending_cache:
             self._remember(cache_key, cache_value)
         return [item for item in translated if item is not None]
@@ -495,7 +593,7 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         target_lang: str = "zh-TW",
         gemma_enabled: bool = False,
         auto_switch_enabled: bool = False,
-        supported_models: Sequence[str] = SUPPORTED_GEMMA_MODEL_NAMES,
+        supported_models: Sequence[str] | None = None,
     ):
         self.google_api_key = ""
         self.google_api_keys: tuple[str, ...] = ()
@@ -510,7 +608,7 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         self.auto_switch_enabled = bool(auto_switch_enabled)
         self.gemma_prompt = (gemma_prompt or "").strip()
         self.screenshot_gemma_prompt = (screenshot_gemma_prompt or "").strip()
-        self.supported_models = tuple(supported_models) if supported_models else SUPPORTED_GEMMA_MODEL_NAMES
+        self.supported_models = self._filter_supported_models(supported_models)
         self.last_config_warning = ""
         self.gemma_model = self.normalize_gemma_model(gemma_model)
         self._configure_google_credentials(
@@ -591,7 +689,7 @@ class GemmaTranslationProvider(KnowledgePromptContext):
                 credential_metadata=effective_metadata,
             )
         if supported_models is not None:
-            new_supported_models = tuple(supported_models) if supported_models else SUPPORTED_GEMMA_MODEL_NAMES
+            new_supported_models = self._filter_supported_models(supported_models)
             if new_supported_models != self.supported_models:
                 with self._rate_limit_lock:
                     previous_timestamps = self._call_timestamps
@@ -621,6 +719,8 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         return self.last_config_warning or None
 
     def available(self) -> bool:
+        if not self.supported_models:
+            return False
         if self.google_api_keys:
             return True
         pool = self._credential_pool
@@ -757,10 +857,13 @@ class GemmaTranslationProvider(KnowledgePromptContext):
             return None
 
     def _candidate_models(self, preferred_model: str) -> tuple[str, ...]:
-        preferred = self.normalize_gemma_model(preferred_model)
-        # Online Gemma rotation is specifically between the two Gemma 4
-        # variants.  Other legacy/optional remote models remain single-model
-        # requests and are never silently substituted.
+        preferred = (preferred_model or "").strip()
+        if preferred not in self.supported_models or preferred not in GOOGLE_FREE_MODEL_IDS:
+            raise ValueError("unsupported_google_model")
+        if not self.auto_switch_enabled:
+            return (preferred,)
+        # Google requests are restricted to the two free Gemma 4 variants;
+        # rate-limit rotation stays within that same allowlist.
         rotation_models = tuple(
             model for model in ("gemma-4-26b-a4b-it", "gemma-4-31b-it")
             if model in self.supported_models
@@ -768,6 +871,12 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         if preferred in rotation_models:
             return tuple(dict.fromkeys((preferred, *rotation_models)))
         return (preferred,)
+
+    @staticmethod
+    def _filter_supported_models(models: Sequence[str] | None) -> tuple[str, ...]:
+        """Keep injectable provider configuration within the free Google allowlist."""
+        requested = SUPPORTED_GEMMA_MODEL_NAMES if models is None else tuple(models)
+        return tuple(model for model in GOOGLE_FREE_MODEL_IDS if model in requested)
 
     @staticmethod
     def _safe_model_switch_error(exc: BaseException) -> bool:
@@ -796,7 +905,7 @@ class GemmaTranslationProvider(KnowledgePromptContext):
 
     def normalize_gemma_model(self, model_name: str | None) -> str:
         requested = (model_name or "").strip()
-        if requested in self.supported_models:
+        if requested in self.supported_models and requested in GOOGLE_FREE_MODEL_IDS:
             return requested
         fallback = DEFAULT_GEMMA_MODEL
         if fallback not in self.supported_models and self.supported_models:
@@ -1034,7 +1143,10 @@ class GemmaTranslationProvider(KnowledgePromptContext):
             raise ValueError("knowledge_prompt_empty")
         if not self.available():
             raise ValueError("missing_google_api_key")
-        model_name = self.normalize_gemma_model(self.gemma_model)
+        # Match the translation routes: when the selected model reaches the
+        # local per-model request cap, use the other allowlisted model if
+        # automatic switching is enabled and it still has capacity.
+        model_name = self._resolve_model()
         if not self._can_call(model_name):
             raise self._bounded_rate_limit_error(self._candidate_models(model_name))
         payload = self._request(
@@ -1326,6 +1438,8 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         target_lang: str | None = None,
         source_text_hint: str | None = None,
         debug_log: Callable[[str], None] | None = None,
+        google_fallback: Callable[[str], str] | None = None,
+        google_fallback_allowed: bool = False,
     ) -> TranslationResult:
         if not image_parts:
             raise ValueError("missing_image_context")
@@ -1345,6 +1459,7 @@ class GemmaTranslationProvider(KnowledgePromptContext):
             self.screenshot_gemma_prompt,
             hashlib.sha1((source_text_hint or "").encode("utf-8")).hexdigest(),
             self.knowledge_revision_token,
+            bool(google_fallback_allowed),
         )
         cached = self._get_cached(cache_key)
         if cached is not None:
@@ -1436,14 +1551,16 @@ class GemmaTranslationProvider(KnowledgePromptContext):
                         )
                     except Exception:
                         pass
-                if not translated:
-                    try:
-                        translated = GoogleTranslator(source=detect_source_language(source_text_hint), target=resolved_target).translate(clean_model_output(source_text_hint)).strip()
+                if (
+                    not translated
+                    and google_fallback_allowed
+                    and google_fallback is not None
+                ):
+                    translated = str(google_fallback(clean_model_output(source_text_hint)) or "").strip()
+                    if translated:
                         actual_provider = "google"
                         requested_provider = self.name
                         fallback_reason = "screenshot_fallback"
-                    except Exception:
-                        translated = ""
             if debug_log is not None:
                 debug_log(f"[screenshot failed] model={model_name} last_raw_len={len(last_raw_text)}")
             if translated:
@@ -1454,15 +1571,17 @@ class GemmaTranslationProvider(KnowledgePromptContext):
         requested_provider = None
         fallback_reason = None
         if source_text_hint and self._should_fallback_to_text_translation(source_text_hint, translated):
-            try:
-                source_lang = detect_source_language(source_text_hint)
-                candidate = clean_model_output(GoogleTranslator(source=source_lang, target=resolved_target).translate(clean_model_output(source_text_hint)).strip())
-                if candidate:
-                    translated = candidate
-                    actual_provider = "google"
-                    requested_provider = self.name
-                    fallback_reason = "screenshot_fallback"
-            except Exception:
+            candidate = ""
+            if google_fallback_allowed and google_fallback is not None:
+                candidate = clean_model_output(
+                    str(google_fallback(clean_model_output(source_text_hint)) or "").strip()
+                )
+            if candidate:
+                translated = candidate
+                actual_provider = "google"
+                requested_provider = self.name
+                fallback_reason = "screenshot_fallback"
+            else:
                 try:
                     translated_result = self.translate(source_text_hint, target_lang=resolved_target)
                     translated = translated_result.text or translated

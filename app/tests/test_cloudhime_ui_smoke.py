@@ -2,12 +2,14 @@ from pathlib import Path
 import json
 import localization
 import pytest
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from CloudHime import Controller, OverlayWindow
 from cloudhime_ui import StatusChargeBar, _resource_path
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
+from cloudhime_workers import OCRWorker
 from themes import build_charge_bar_colors, resolve_theme
 
 
@@ -42,6 +44,231 @@ def test_luna_route_requires_enabled_config_and_enables_it_on_selection():
     assert Controller._required_provider_setup(controller) is None
 
 
+def _rate_limit_controller(auto_interval=10):
+    controller = Controller.__new__(Controller)
+    controller._shutdown_pending = False
+    controller.scan_generation = 4
+    controller._google_rate_limited_generation = None
+    controller.current_auto_interval = auto_interval
+    controller.scan_in_progress = True
+    controller.overlay = SimpleNamespace(snapshot_results=Mock(return_value=[]))
+    controller.cooldown_timer = SimpleNamespace(isActive=Mock(return_value=False))
+    controller.reset_immediate_btn = Mock()
+    controller.on_scan_complete = Mock()
+    controller.pause_auto_scan = Mock()
+    return controller
+
+
+def _configure_real_rate_limit_pause(controller, visible_results):
+    controller.scan_mode = "fullscreen"
+    controller.region_render_mode = "bubble"
+    controller.last_scan_results = [("previous complete caption", 1, 2, 3, 4)]
+    controller.overlay = SimpleNamespace(
+        snapshot_results=Mock(return_value=visible_results)
+    )
+    controller.auto_timer = SimpleNamespace(stop=Mock())
+    controller.display_timer = SimpleNamespace(stop=Mock())
+    controller.btn_30 = SimpleNamespace(setChecked=Mock())
+    controller.cooldown_timer = SimpleNamespace(
+        isActive=Mock(return_value=False), stop=Mock()
+    )
+    controller._refresh_auto_scan_button = Mock()
+    controller._set_status_text = Mock()
+    controller._pending_stream_updates = {}
+    controller._stream_render_timer = SimpleNamespace(stop=Mock())
+    controller.worker = None
+    return controller
+
+
+def test_google_rate_limit_pauses_auto_scan_after_committing_results():
+    controller = _rate_limit_controller()
+    results = [("partial caption", 1, 2, 3, 4)]
+
+    Controller.on_scan_provider_rate_limited_for_generation(
+        controller, 4, "google", True
+    )
+    Controller.on_scan_complete_for_generation(controller, 4, results)
+
+    controller.on_scan_complete.assert_called_once_with(results)
+    controller.pause_auto_scan.assert_called_once_with(
+        rate_limited=True, preserve_last_scan_results=False
+    )
+    assert controller._google_rate_limited_generation is None
+    for language in localization.SUPPORTED_UI_LANGUAGES:
+        message = localization.tr(
+            "controller.status.auto_paused_rate_limited", language
+        )
+        assert "Google" in message
+        assert message != localization.tr("controller.status.auto_paused", language)
+
+
+def test_google_rate_limit_empty_result_keeps_existing_caption_and_pauses(monkeypatch):
+    import cloudhime_ui
+
+    monkeypatch.setattr(cloudhime_ui, "google_cooldown_remaining_seconds", lambda: None)
+    controller = _rate_limit_controller()
+    visible_partial = [("visible partial stream", 1, 2, 3, 4)]
+    _configure_real_rate_limit_pause(controller, visible_partial)
+    controller.pause_auto_scan = lambda **kwargs: Controller.pause_auto_scan(
+        controller, **kwargs
+    )
+
+    Controller.on_scan_provider_rate_limited_for_generation(
+        controller, 4, "google", False
+    )
+    Controller.on_scan_complete_for_generation(controller, 4, [])
+
+    controller.on_scan_complete.assert_not_called()
+    assert controller.current_auto_interval == 0
+    assert controller._paused_auto_interval == 10
+    assert controller.scan_generation == 5
+    assert controller.last_scan_results == [("previous complete caption", 1, 2, 3, 4)]
+    assert controller.overlay.snapshot_results() == visible_partial
+    controller._set_status_text.assert_called_once_with(
+        "controller.status.auto_paused_rate_limited"
+    )
+    assert controller.reset_immediate_btn.call_count == 2
+
+    controller._open_required_provider_setup = Mock(return_value=False)
+    controller.schedule_next_scan = Mock()
+    controller.ui_language = "en"
+    controller.random_scan_center_seconds = 10
+    Controller.start_auto_scan(controller, scan_immediately=False)
+    assert controller.current_auto_interval == 10
+    controller.schedule_next_scan.assert_called_once_with()
+
+
+def test_google_rate_limit_without_translation_keeps_old_results_with_raw_ocr_output():
+    controller = _rate_limit_controller()
+    _configure_real_rate_limit_pause(
+        controller, [("old visible caption", 1, 2, 3, 4)]
+    )
+    controller.pause_auto_scan = lambda **kwargs: Controller.pause_auto_scan(
+        controller, **kwargs
+    )
+    raw_ocr_results = [("untranslated source", 5, 6, 7, 8)]
+
+    Controller.on_scan_provider_rate_limited_for_generation(
+        controller, 4, "google", False
+    )
+    Controller.on_scan_complete_for_generation(controller, 4, raw_ocr_results)
+
+    controller.on_scan_complete.assert_not_called()
+    assert controller.last_scan_results == [("previous complete caption", 1, 2, 3, 4)]
+    assert controller.current_auto_interval == 0
+
+
+def test_queued_worker_rate_limit_precedes_scan_completion_for_same_generation(qtbot):
+    worker = OCRWorker()
+    controller = _rate_limit_controller()
+    order = []
+    controller.on_scan_complete = Mock(
+        side_effect=lambda results: order.append(("complete", results))
+    )
+    controller.pause_auto_scan = Mock(
+        side_effect=lambda **kwargs: order.append(("pause", kwargs))
+    )
+    worker.set_scan_generation(4)
+    worker.scan_provider_rate_limited.connect(
+        controller.on_scan_provider_rate_limited_for_generation,
+        Qt.QueuedConnection,
+    )
+    worker.scan_finished.connect(
+        controller.on_scan_complete_for_generation,
+        Qt.QueuedConnection,
+    )
+    results = [("translated caption", 1, 2, 3, 4)]
+
+    try:
+        worker._emit_scan_provider_rate_limited(
+            "google", had_translation_success=True
+        )
+        worker._emit_scan_finished(results)
+        qtbot.waitUntil(lambda: len(order) == 2, timeout=2000)
+
+        assert order == [
+            ("complete", [list(results[0])]),
+            (
+                "pause",
+                {
+                    "rate_limited": True,
+                    "preserve_last_scan_results": False,
+                },
+            ),
+        ]
+    finally:
+        worker.cleanup()
+
+
+def test_google_rate_limit_ignores_other_provider_stale_and_manual_scans():
+    other_provider = _rate_limit_controller()
+    Controller.on_scan_provider_rate_limited_for_generation(
+        other_provider, 4, "openai", True
+    )
+    Controller.on_scan_complete_for_generation(other_provider, 4, [("ok", 0, 0, 1, 1)])
+    other_provider.pause_auto_scan.assert_not_called()
+
+    stale = _rate_limit_controller()
+    Controller.on_scan_provider_rate_limited_for_generation(stale, 3, "google", True)
+    Controller.on_scan_complete_for_generation(stale, 4, [("new scan", 0, 0, 1, 1)])
+    stale.pause_auto_scan.assert_not_called()
+
+    manual = _rate_limit_controller(auto_interval=0)
+    Controller.on_scan_provider_rate_limited_for_generation(manual, 4, "google", True)
+    Controller.on_scan_complete_for_generation(manual, 4, [("manual", 0, 0, 1, 1)])
+    manual.on_scan_complete.assert_called_once()
+    manual.pause_auto_scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("cooldown_seconds", "expected_key"),
+    [
+        (0, "controller.status.auto_paused_rate_limited_cooldown"),
+        (None, "controller.status.auto_paused_rate_limited"),
+    ],
+)
+def test_google_rate_limit_status_uses_only_a_bounded_snapshot(
+    monkeypatch, cooldown_seconds, expected_key
+):
+    import cloudhime_ui
+
+    monkeypatch.setattr(
+        cloudhime_ui,
+        "google_cooldown_remaining_seconds",
+        lambda: cooldown_seconds,
+    )
+    controller = _rate_limit_controller()
+    _configure_real_rate_limit_pause(controller, [])
+    controller.pause_auto_scan = lambda **kwargs: Controller.pause_auto_scan(
+        controller, **kwargs
+    )
+
+    Controller.on_scan_provider_rate_limited_for_generation(
+        controller, 4, "google", True
+    )
+    Controller.on_scan_complete_for_generation(controller, 4, [("translated", 1, 2, 3, 4)])
+
+    assert controller._set_status_text.call_args.args[0] == expected_key
+    if cooldown_seconds is None:
+        assert controller._set_status_text.call_args.kwargs == {}
+    else:
+        assert controller._set_status_text.call_args.kwargs == {"seconds": 0}
+
+
+def test_stale_and_manual_google_rate_limits_do_not_read_local_cooldown(monkeypatch):
+    import cloudhime_ui
+
+    read_cooldown = Mock(return_value=30)
+    monkeypatch.setattr(cloudhime_ui, "google_cooldown_remaining_seconds", read_cooldown)
+
+    stale = _rate_limit_controller()
+    Controller.on_scan_provider_rate_limited_for_generation(stale, 3, "google", True)
+    manual = _rate_limit_controller(auto_interval=0)
+    Controller.on_scan_provider_rate_limited_for_generation(manual, 4, "google", True)
+
+    read_cooldown.assert_not_called()
+
+
 def test_resource_path_resolves_bundled_assets():
     asset_path = Path(_resource_path("assets/bg_dark.png"))
 
@@ -72,6 +299,491 @@ def test_cloudhime_startup(qtbot, monkeypatch):
 
     window.close_app()
     qtbot.waitUntil(lambda: not window.isVisible() and not overlay.isVisible(), timeout=2000)
+
+
+def test_windows_ocr_language_load_and_switch_are_independent(qtbot, monkeypatch):
+    monkeypatch.setattr("cloudhime_ui.GlobalHotKeyFilter.register_hotkey", lambda self, hwnd: None, raising=False)
+    monkeypatch.setattr("cloudhime_ui.GlobalHotKeyFilter.unregister_hotkey", lambda self, hwnd: None, raising=False)
+    monkeypatch.setattr(
+        "cloudhime_ui.load_settings_data",
+        lambda paths: ({"windows_ocr_language": "zh-Hant-TW"}, None),
+        raising=False,
+    )
+    monkeypatch.setattr(Controller, "save_settings", lambda self: True, raising=False)
+    monkeypatch.setattr("PySide6.QtWidgets.QApplication.quit", lambda *args, **kwargs: None, raising=False)
+
+    overlay = OverlayWindow()
+    qtbot.addWidget(overlay)
+    controller = Controller(overlay)
+    qtbot.addWidget(controller)
+    controller.trigger_scan_sequence = Mock()
+
+    qtbot.waitUntil(lambda: controller.worker.windows_ocr_language == "zh-Hant-TW")
+    assert controller.windows_ocr_language == "zh-Hant-TW"
+    assert controller.settings_window is None
+    assert controller.worker.translation_target_lang == localization.get_translation_target_lang("en")
+
+    # The real settings UI exposes only Windows OCR source-language choices.
+    controller.toggle_settings_window()
+    window = controller.settings_window
+    assert [window.cmb_windows_ocr_language.itemData(i) for i in range(window.cmb_windows_ocr_language.count())] == [
+        "ja-JP", "zh-Hant-TW"
+    ]
+    controller.openai_enabled = True
+    controller.worker.openai_enabled = True
+    prior_target = controller.worker.translation_target_lang
+    prior_generation = controller.scan_generation
+    window.cmb_windows_ocr_language.setCurrentIndex(0)
+
+    assert controller.windows_ocr_language == "ja-JP"
+    assert controller.scan_generation == prior_generation + 1
+    assert controller.last_scan_results == []
+    assert controller.windows_ocr_language_status == "pending"
+    assert window.lbl_windows_ocr_language_status.text() == localization.tr(
+        "settings_windows_ocr_language.pending", controller.ui_language
+    )
+    assert controller.openai_enabled and controller.worker.openai_enabled
+    assert controller.worker.translation_target_lang == prior_target
+    # Changing an OCR setting must not silently start a network translation.
+    controller.trigger_scan_sequence.assert_not_called()
+    qtbot.waitUntil(lambda: controller.worker.windows_ocr_language == "ja-JP")
+
+    unchanged_generation = controller.scan_generation
+    assert not controller.set_windows_ocr_language("ja-JP")
+    assert controller.scan_generation == unchanged_generation
+    assert controller.trigger_scan_sequence.call_count == 0
+
+    # A late status for the previously selected locale must not replace the
+    # pending state for the current selection.
+    assert not controller.on_windows_ocr_language_status("zh-Hant-TW", "zh-Hant-TW")
+    assert controller.windows_ocr_language_status == "pending"
+    assert controller.on_windows_ocr_language_status("ja-JP", "unknown-locale")
+    assert controller.windows_ocr_language_status == "unverified"
+    assert window.lbl_windows_ocr_language_status.text() == localization.tr(
+        "settings_windows_ocr_language.unverified", controller.ui_language
+    )
+    assert controller.on_windows_ocr_language_status("ja-JP", "<script>alert(1)</script>")
+    assert controller.windows_ocr_language_status == "unverified"
+    assert controller.on_windows_ocr_language_status("ja-JP", "ja")
+    assert controller.windows_ocr_language_status == "actual"
+    assert "ja" in window.lbl_windows_ocr_language_status.text()
+    assert controller.on_windows_ocr_language_status("ja-JP", "en-US")
+    assert controller.windows_ocr_language_status == "fallback"
+    assert "en-US" in window.lbl_windows_ocr_language_status.text()
+    assert controller.on_windows_ocr_language_status("ja-JP", "zh-Hant-TW")
+    assert controller.windows_ocr_language_status == "fallback"
+    assert "zh-Hant-TW" in window.lbl_windows_ocr_language_status.text()
+    assert controller.windows_ocr_effective_language == "zh-Hant-TW"
+
+    controller.close_app()
+    qtbot.waitUntil(lambda: not controller.isVisible() and not overlay.isVisible(), timeout=2000)
+
+
+def test_ocr_backend_reload_waits_for_active_scan_and_persists_desired_chain(
+    qtbot, monkeypatch
+):
+    monkeypatch.setattr(
+        "cloudhime_ui.GlobalHotKeyFilter.register_hotkey",
+        lambda self, hwnd: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cloudhime_ui.GlobalHotKeyFilter.unregister_hotkey",
+        lambda self, hwnd: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cloudhime_ui.load_settings_data",
+        lambda _paths: ({"ocr_backend_chain": ["windows"]}, None),
+        raising=False,
+    )
+    saved_chains = []
+    monkeypatch.setattr(
+        Controller,
+        "save_settings",
+        lambda self: saved_chains.append(
+            self.get_settings_payload()["ocr_backend_chain"]
+        ) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "PySide6.QtWidgets.QApplication.quit",
+        lambda *args, **kwargs: None,
+        raising=False,
+    )
+
+    reload_events = []
+
+    def fake_discover_backends(chain):
+        reload_events.append((list(chain or []), threading.get_ident()))
+        return []
+
+    monkeypatch.setattr(
+        "cloudhime_workers.discover_backends", fake_discover_backends
+    )
+    overlay = OverlayWindow()
+    qtbot.addWidget(overlay)
+    controller = Controller(overlay)
+    qtbot.addWidget(controller)
+    controller.trigger_scan_sequence = Mock()
+    worker = controller.worker
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+
+    try:
+        qtbot.waitUntil(
+            lambda: (
+                worker.ocr_backend_chain == ["windows"]
+                and bool(reload_events)
+                and reload_events[-1][0] == ["windows"]
+            ),
+            timeout=2000,
+        )
+        assert reload_events[-1][1] != threading.get_ident()
+        reload_events.clear()
+        saved_chains.clear()
+
+        def blocked_scan():
+            scan_entered.set()
+            if not release_scan.wait(timeout=3):
+                raise AssertionError("test scan barrier was not released")
+
+        worker._run_scan_once = blocked_scan
+        controller.request_scan.emit()
+        assert scan_entered.wait(timeout=2)
+
+        desired_chain = ["windows", "tesseract"]
+        controller.set_ocr_backend_chain(desired_chain)
+
+        # The controller and persistence view update synchronously, while the
+        # worker-owned backend state waits behind the active scan's Qt slot.
+        assert controller.get_ocr_backend_chain() == desired_chain
+        assert controller.get_settings_payload()["ocr_backend_chain"] == desired_chain
+        assert saved_chains == [desired_chain]
+        assert worker.ocr_backend_chain == ["windows"]
+        assert reload_events == []
+
+        release_scan.set()
+        qtbot.waitUntil(
+            lambda: (
+                worker.ocr_backend_chain == desired_chain
+                and bool(reload_events)
+                and reload_events[-1][0] == desired_chain
+            ),
+            timeout=2000,
+        )
+        assert reload_events[-1][0] == desired_chain
+        assert reload_events[-1][1] != threading.get_ident()
+        assert controller.ocr_thread.isRunning()
+    finally:
+        release_scan.set()
+        controller.close_app()
+        qtbot.waitUntil(
+            lambda: not controller.isVisible() and not overlay.isVisible(),
+            timeout=3000,
+        )
+
+
+def _make_backend_reload_status_controller(
+    qtbot, monkeypatch, discover_backends, backend_chain=("windows",)
+):
+    monkeypatch.setattr(
+        "cloudhime_ui.GlobalHotKeyFilter.register_hotkey",
+        lambda self, hwnd: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cloudhime_ui.GlobalHotKeyFilter.unregister_hotkey",
+        lambda self, hwnd: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cloudhime_ui.load_settings_data",
+        lambda _paths: ({"ocr_backend_chain": list(backend_chain)}, None),
+        raising=False,
+    )
+    monkeypatch.setattr(Controller, "save_settings", lambda _self: True, raising=False)
+    monkeypatch.setattr(
+        "PySide6.QtWidgets.QApplication.quit",
+        lambda *args, **kwargs: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "cloudhime_workers.discover_backends", discover_backends
+    )
+
+    overlay = OverlayWindow()
+    qtbot.addWidget(overlay)
+    controller = Controller(overlay)
+    qtbot.addWidget(controller)
+    qtbot.waitUntil(
+        lambda: controller.worker.ocr_backend_chain == list(backend_chain),
+        timeout=2000,
+    )
+    messages = []
+    controller._set_status_message = lambda text: messages.append(
+        (threading.get_ident(), text)
+    )
+    return controller, overlay, messages
+
+
+def test_backend_install_finish_retries_partial_same_chain_on_worker_thread(
+    qtbot, monkeypatch
+):
+    from ocr_backend_panel import OcrBackendSettingsPanel
+
+    chain = ["windows", "tesseract"]
+    install_ready = False
+    discovery_calls = []
+    windows_backend = SimpleNamespace(name="windows")
+    tesseract_backend = SimpleNamespace(name="tesseract")
+
+    def discover(requested_chain):
+        discovery_calls.append(list(requested_chain))
+        if "tesseract" in requested_chain and install_ready:
+            return [windows_backend, tesseract_backend]
+        return [windows_backend]
+
+    controller, overlay, _messages = _make_backend_reload_status_controller(
+        qtbot,
+        monkeypatch,
+        discover,
+        backend_chain=chain,
+    )
+    panel = OcrBackendSettingsPanel(controller)
+    qtbot.addWidget(panel)
+    panel._cache_backend_state = lambda _name: SimpleNamespace(
+        available=True, detail="Ready"
+    )
+    panel._busy_backend = "tesseract"
+    panel._install_jobs["tesseract"] = (None, None)
+
+    try:
+        qtbot.waitUntil(
+            lambda: [
+                backend.name for backend in controller.worker.ocr_backends
+            ] == ["windows"],
+            timeout=2000,
+        )
+        initial_generation = controller.worker._ocr_backend_reload_generation
+        initial_discovery_count = len(discovery_calls)
+        install_ready = True
+
+        # The install callback re-submits the already-selected chain. Its
+        # queued worker reload must retry a chain that was only partially found.
+        panel._on_install_finished("tesseract", True, "")
+        qtbot.waitUntil(
+            lambda: [
+                backend.name for backend in controller.worker.ocr_backends
+            ] == ["windows", "tesseract"],
+            timeout=2000,
+        )
+
+        assert controller.get_ocr_backend_chain() == chain
+        assert controller.worker.ocr_backend_chain == chain
+        assert controller.worker._ocr_backend_reload_generation == initial_generation + 1
+        assert discovery_calls[initial_discovery_count:] == [chain]
+    finally:
+        controller.close_app()
+        qtbot.waitUntil(
+            lambda: not controller.isVisible() and not overlay.isVisible(),
+            timeout=3000,
+        )
+
+
+def test_current_ocr_backend_reload_failure_is_queued_localized_and_safe(
+    qtbot, monkeypatch
+):
+    def discover(chain):
+        if "tesseract" in chain:
+            raise RuntimeError("sensitive raw diagnostic")
+        return [SimpleNamespace(name="windows")]
+
+    controller, overlay, messages = _make_backend_reload_status_controller(
+        qtbot, monkeypatch, discover
+    )
+    main_thread_id = threading.get_ident()
+    old_worker_chain = list(controller.worker.ocr_backend_chain)
+    desired_chain = ["windows", "tesseract"]
+
+    try:
+        controller.set_ocr_backend_chain(desired_chain)
+        qtbot.waitUntil(lambda: bool(messages), timeout=2000)
+
+        assert messages == [
+            (
+                main_thread_id,
+                localization.tr(
+                    "controller.status.ocr_backend_reload_failed",
+                    controller.ui_language,
+                ),
+            )
+        ]
+        assert "sensitive raw diagnostic" not in messages[0][1]
+        assert controller.get_ocr_backend_chain() == desired_chain
+        assert controller.worker.ocr_backend_chain == old_worker_chain
+    finally:
+        controller.close_app()
+        qtbot.waitUntil(
+            lambda: not controller.isVisible() and not overlay.isVisible(),
+            timeout=3000,
+        )
+
+
+def test_stale_ocr_backend_failure_is_ignored_after_aba_chain_change(
+    qtbot, monkeypatch
+):
+    first_a_started = threading.Event()
+    release_first_a = threading.Event()
+    a_attempts = 0
+
+    def discover(chain):
+        nonlocal a_attempts
+        if chain == ["windows", "tesseract"]:
+            a_attempts += 1
+            if a_attempts == 1:
+                first_a_started.set()
+                assert release_first_a.wait(timeout=3)
+                raise RuntimeError("stale raw diagnostic")
+            return [SimpleNamespace(name="windows")]
+        if chain == ["windows", "rapidocr"]:
+            return [
+                SimpleNamespace(name="windows"),
+                SimpleNamespace(name="rapidocr"),
+            ]
+        return [SimpleNamespace(name="windows")]
+
+    controller, overlay, messages = _make_backend_reload_status_controller(
+        qtbot, monkeypatch, discover
+    )
+    main_thread_id = threading.get_ident()
+    chain_a = ["windows", "tesseract"]
+    chain_b = ["windows", "rapidocr"]
+
+    try:
+        controller.set_ocr_backend_chain(chain_a)
+        assert first_a_started.wait(timeout=2)
+        first_request_id = controller._ocr_backend_chain_request_id
+
+        controller.set_ocr_backend_chain(chain_b)
+        controller.set_ocr_backend_chain(chain_a)
+        latest_request_id = controller._ocr_backend_chain_request_id
+        assert latest_request_id == first_request_id + 2
+        assert controller.get_ocr_backend_chain() == chain_a
+
+        release_first_a.set()
+        qtbot.waitUntil(
+            lambda: (
+                controller.worker.ocr_backend_chain == chain_a
+                and bool(messages)
+            ),
+            timeout=3000,
+        )
+
+        assert messages == [
+            (
+                main_thread_id,
+                localization.tr(
+                    "controller.status.ocr_backend_partial",
+                    controller.ui_language,
+                ),
+            )
+        ]
+        assert "stale raw diagnostic" not in messages[0][1]
+        current_status = controller._localized_status
+        assert not controller.on_ocr_backend_chain_reload_finished(
+            first_request_id, chain_a, "loaded"
+        )
+        assert controller._localized_status == current_status
+    finally:
+        release_first_a.set()
+        controller.close_app()
+        qtbot.waitUntil(
+            lambda: not controller.isVisible() and not overlay.isVisible(),
+            timeout=3000,
+        )
+
+
+def test_loaded_backend_response_clears_only_current_ocr_status(
+    qtbot, monkeypatch
+):
+    def discover(chain):
+        if "rapidocr" in chain:
+            return [
+                SimpleNamespace(name="windows"),
+                SimpleNamespace(name="rapidocr"),
+            ]
+        return [SimpleNamespace(name="windows")]
+
+    controller, overlay, messages = _make_backend_reload_status_controller(
+        qtbot, monkeypatch, discover
+    )
+    desired_chain = ["windows", "rapidocr"]
+
+    try:
+        controller._set_status_text("controller.status.ocr_backend_partial")
+        assert controller._localized_status[0] == "controller.status.ocr_backend_partial"
+
+        controller.set_ocr_backend_chain(desired_chain)
+        qtbot.waitUntil(
+            lambda: (
+                controller.worker.ocr_backend_chain == desired_chain
+                and controller._localized_status is not None
+                and controller._localized_status[0] == "controller.status.ready"
+            ),
+            timeout=2000,
+        )
+        assert messages[-1][1] == controller._tr("controller.status.ready")
+
+        controller._set_status_text("controller.status.immediate_scanning")
+        scanning_status = controller._localized_status
+        request_id = controller._ocr_backend_chain_request_id
+        assert not controller.on_ocr_backend_chain_reload_finished(
+            request_id, desired_chain, "loaded"
+        )
+        assert controller._localized_status == scanning_status
+        assert messages[-1][1] == scanning_status[3]
+    finally:
+        controller.close_app()
+        qtbot.waitUntil(
+            lambda: not controller.isVisible() and not overlay.isVisible(),
+            timeout=3000,
+        )
+
+
+def test_ocr_backend_reload_status_copy_is_localized_for_all_languages():
+    expected_failure = {
+        "en": "The new OCR engine could not be loaded; the previous settings remain active.",
+        "ja": "新しい OCR エンジンを読み込めませんでした。以前の設定を引き続き使用します。",
+        "zh-TW": "新 OCR 引擎載入失敗，仍使用原設定。",
+    }
+    expected_partial = {
+        "en": "Some selected OCR engines are unavailable; using the engines that loaded.",
+        "ja": "選択した OCR エンジンの一部を利用できません。読み込めたエンジンを使用します。",
+        "zh-TW": "所選 OCR 引擎未全部載入，將使用可用引擎。",
+    }
+
+    for language in localization.SUPPORTED_UI_LANGUAGES:
+        assert localization.tr(
+            "controller.status.ocr_backend_reload_failed", language
+        ) == expected_failure[language]
+        assert localization.tr(
+            "controller.status.ocr_backend_partial", language
+        ) == expected_partial[language]
+
+
+def test_windows_ocr_status_copy_is_localized_for_all_ui_languages():
+    for language in localization.SUPPORTED_UI_LANGUAGES:
+        pending = localization.tr("settings_windows_ocr_language.pending", language)
+        actual = localization.tr(
+            "settings_windows_ocr_language.actual",
+            language,
+            actual_language="Japanese",
+        )
+        unverified = localization.tr(
+            "settings_windows_ocr_language.unverified", language
+        )
+        assert pending and actual and "Japanese" in actual and unverified
 
 
 def test_controller_main_controls_match_available_actions(qtbot, monkeypatch):
@@ -1613,9 +2325,9 @@ def test_controller_applies_availability_without_switching_worker_model(qtbot):
         status="no_key",
         error_code="no_key",
     )
-    controller.worker = SimpleNamespace(gemma_model="gemini-2.5-pro")
+    controller.worker = SimpleNamespace(gemma_model="gemma-4-26b-a4b-it")
     controller.cmb_ai_model = QComboBox()
-    controller.cmb_ai_model.addItem("Gemini Pro", "gemini-2.5-pro")
+    controller.cmb_ai_model.addItem("Gemma 4 26B A4B", "gemma-4-26b-a4b-it")
     controller.settings_window = None
 
     result = ModelDiscoveryResult(
@@ -1627,9 +2339,10 @@ def test_controller_applies_availability_without_switching_worker_model(qtbot):
 
     ids = [controller.cmb_ai_model.itemData(i) for i in range(controller.cmb_ai_model.count())]
     assert "gemma-4-31b-it" in ids
-    assert "gemini-2.5-pro" in ids
-    assert controller.cmb_ai_model.currentData() == "gemini-2.5-pro"
-    assert controller.worker.gemma_model == "gemini-2.5-pro"
+    assert "gemma-4-26b-a4b-it" in ids
+    assert "gemini-2.5-pro" not in ids
+    assert controller.cmb_ai_model.currentData() == "gemma-4-26b-a4b-it"
+    assert controller.worker.gemma_model == "gemma-4-26b-a4b-it"
 
 
 def test_controller_without_api_key_does_not_emit_remote_refresh(qtbot):

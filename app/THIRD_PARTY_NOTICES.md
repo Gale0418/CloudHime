@@ -39,6 +39,21 @@ Qt library replacement and source access are described in
 The native component versions, source notices, and verification limits are
 listed in `third-party-licenses/NATIVE-RUNTIME-NOTICES.md`.
 
+## OpenCC conversion
+
+CloudHime uses `opencc-py` 1.4.2 and `opencc-data` 1.4.2 for Chinese
+character conversion. The Python implementation and the separately distributed
+dictionary data are licensed under Apache-2.0. The data package is generated
+from OpenCC resources; its publisher maintains a separate repository.
+
+- OpenCC: https://github.com/BYVoid/OpenCC
+- Python package: https://pypi.org/project/opencc-py/1.4.2/
+- Data package and source: https://github.com/nk2028/opencc-data
+
+The release dependency-license inventory collects the license files from the
+exact pinned wheels. Distribution must include those license files and retain
+the applicable upstream attribution.
+
 ## GenSen Rounded UI fonts
 
 - Project: https://github.com/ButTaiwan/gensen-font

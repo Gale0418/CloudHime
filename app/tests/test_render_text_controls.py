@@ -103,6 +103,129 @@ def test_screenshot_growing_stream_stays_anchored_and_matches_final(qtbot):
     assert bubble.measure_text_height(text, bubble.width(), font_size) <= bubble.height() - bubble.text_padding * 2
 
 
+@pytest.mark.parametrize(
+    "mode, expected_texts",
+    [
+        (REGION_RENDER_BUBBLE, ["上方泡泡", "下方泡泡"]),
+        (REGION_RENDER_SCREENSHOT, ["上方泡泡\n下方泡泡"]),
+    ],
+)
+def test_controller_stream_handler_preserves_render_mode_semantics(
+    qtbot, mode, expected_texts
+):
+    overlay = _overlay(qtbot, mode)
+    controller = SimpleNamespace(
+        overlay=overlay,
+        scan_mode=SCAN_MODE_REGION,
+        region_render_mode=mode,
+        region_relief_offset_x=0,
+        region_relief_offset_y=0,
+        region_relief_font_pt=18,
+        region_frame_opacity=40,
+        selected_region=(400, 260, 200, 120),
+    )
+    partial_results = [
+        ("上方泡泡", 430, 275, 60, 30),
+        ("下方泡泡", 440, 320, 70, 30),
+    ]
+
+    Controller.on_streaming_update(controller, partial_results)
+
+    assert [bubble.text() for bubble in overlay.bubbles] == expected_texts
+    if mode == REGION_RENDER_SCREENSHOT:
+        assert overlay.bubbles[0].geometry() == QRect(400, 260, 200, 120)
+
+    next_snapshot = [
+        ("上方泡泡更新", 430, 275, 60, 30),
+        ("下方泡泡更新", 440, 320, 70, 30),
+    ]
+    Controller.on_streaming_update(controller, next_snapshot)
+    updated_texts = (
+        ["上方泡泡更新\n下方泡泡更新"]
+        if mode == REGION_RENDER_SCREENSHOT
+        else ["上方泡泡更新", "下方泡泡更新"]
+    )
+    assert [bubble.text() for bubble in overlay.bubbles] == updated_texts
+
+
+def test_existing_screenshot_caption_reflows_growing_combined_stream(qtbot):
+    overlay = OverlayWindow()
+    qtbot.addWidget(overlay)
+    overlay.setGeometry(0, 0, 1600, 900)
+    offset = QPoint(18, 12)
+    selection = (600, 350, 200, 120)
+    overlay.set_render_context(
+        SCAN_MODE_REGION,
+        REGION_RENDER_SCREENSHOT,
+        relief_offset_x=offset.x(),
+        relief_offset_y=offset.y(),
+        relief_font_pt=18,
+        scan_region=selection,
+    )
+    source_rect = (630, 365, 60, 30)
+    overlay.update_bubbles([("", *source_rect)])
+    controller = SimpleNamespace(
+        overlay=overlay,
+        scan_mode=SCAN_MODE_REGION,
+        region_render_mode=REGION_RENDER_SCREENSHOT,
+        region_relief_offset_x=offset.x(),
+        region_relief_offset_y=offset.y(),
+        region_relief_font_pt=18,
+        region_frame_opacity=40,
+        selected_region=selection,
+    )
+    overlay.update_bubble_text_only([("", *source_rect)])
+    empty_bubble = overlay.bubbles[0]
+    assert empty_bubble.geometry() == QRect(*selection).translated(offset)
+
+    overlay.update_bubble_text_only([("短句更新", *source_rect)])
+    short_bubble = overlay.bubbles[0]
+    assert short_bubble.geometry() == QRect(*selection).translated(offset)
+    assert short_bubble.measure_label_height(
+        short_bubble.text(), short_bubble.width(), short_bubble.font().pointSizeF()
+    ) <= short_bubble.height()
+
+    partial_results = [
+        ("A longer translated sentence with useful context. " * 3, 430, 275, 60, 30),
+        ("Another sentence that continues the same caption. " * 3, 440, 320, 70, 30),
+    ]
+    expected_text = "\n".join(text.strip() for text, *_ in partial_results)
+
+    Controller.on_streaming_update(controller, partial_results)
+
+    streamed_bubble = overlay.bubbles[0]
+    streamed_geometry = streamed_bubble.geometry()
+    assert streamed_bubble.text() == expected_text
+    assert streamed_bubble.measure_label_height(
+        expected_text, streamed_geometry.width(), streamed_bubble.font().pointSizeF()
+    ) <= streamed_geometry.height()
+    anchor_center = QRect(*selection).center() + offset
+    assert abs(streamed_geometry.center().x() - anchor_center.x()) <= 1
+    assert abs(streamed_geometry.center().y() - anchor_center.y()) <= 1
+
+    overlay.update_bubbles([(expected_text, *source_rect)])
+    final_bubble = overlay.bubbles[0]
+    assert final_bubble.geometry() == streamed_geometry
+    assert final_bubble.font().pointSizeF() == streamed_bubble.font().pointSizeF()
+    assert final_bubble.measure_label_height(
+        expected_text, final_bubble.width(), final_bubble.font().pointSizeF()
+    ) <= final_bubble.height()
+
+
+def test_screenshot_caption_larger_than_viewport_stays_bounded(qtbot):
+    overlay = _overlay(qtbot, REGION_RENDER_SCREENSHOT, font_pt=18)
+    source = (440, 300, 90, 32)
+    overlay.update_bubbles([("短句", *source)])
+    overlay.update_bubble_text_only([("長文字" * 5000, *source)])
+
+    bubble = overlay.bubbles[0]
+    assert overlay.rect().contains(bubble.geometry())
+    assert bubble.font().pointSizeF() == 8
+    assert bubble.measure_label_height(
+        bubble.text(), bubble.width(), bubble.font().pointSizeF()
+    ) > bubble.height()
+
+
 @pytest.mark.parametrize("mode", REGION_RENDER_MODES)
 @pytest.mark.parametrize("offset", [-1000, 1000])
 def test_maximum_offsets_keep_caption_within_overlay(qtbot, mode, offset):
@@ -194,10 +317,12 @@ def test_controller_setting_change_refreshes_visible_bubbles_and_payload(qtbot):
         screenshot_gemma_prompt="",
         auto_threshold_refresh_minutes=10,
         google_ocr_enabled=False,
+        _desired_ocr_backend_chain=["windows"],
         random_scan_center_seconds=10,
         random_scan_jitter_percent=0,
         region_pass_through=False,
         get_ui_language=lambda: "zh-TW",
+        get_ocr_backend_chain=lambda: Controller.get_ocr_backend_chain(controller),
         schedule_save_settings=lambda: None,
         refresh_overlay_from_last_results=lambda: Controller.refresh_overlay_from_last_results(controller),
     )

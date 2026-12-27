@@ -12,6 +12,19 @@ from settings_store import (
 )
 from translation_registry import build_translation_registry, TranslationProviderRegistryConfig
 
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), ("false", False), ("invalid", True)])
+def test_manga_mode_settings_preserve_choice_and_legacy_default(value, expected):
+    assert normalize_settings_payload({}, region_opacity=40)["manga_mode_enabled"] is True
+    assert normalize_settings_payload({"manga_mode_enabled": value}, region_opacity=40)["manga_mode_enabled"] is expected
+
+
+def test_manga_mode_choice_survives_settings_reload(tmp_path):
+    paths = create_settings_paths(str(tmp_path / "install"), str(tmp_path / "appdata"))
+    save_settings_data(paths, normalize_settings_payload({"manga_mode_enabled": False}, region_opacity=40))
+    restored, _source = load_settings_data(paths)
+    assert normalize_settings_payload(restored, region_opacity=40)["manga_mode_enabled"] is False
+
 def test_normalize_settings_payload_applies_local_multimodal_defaults():
     normalized = normalize_settings_payload({}, region_opacity=40)
 
@@ -363,3 +376,24 @@ def test_japanese_ui_language_is_persisted_as_canonical_locale():
     normalized = normalize_settings_payload({"ui_language": "ja-JP"}, region_opacity=40)
 
     assert normalized["ui_language"] == "ja"
+
+
+def test_windows_ocr_language_roundtrip_and_legacy_default(tmp_path):
+    assert normalize_settings_payload({}, region_opacity=40)["windows_ocr_language"] == "ja-JP"
+    assert normalize_settings_payload(
+        {"windows_ocr_language": "zh-Hant-TW"}, region_opacity=40
+    )["windows_ocr_language"] == "zh-Hant-TW"
+    for invalid in ("zh-TW", "en-US", None, 42, ["ja-JP"], {"locale": "ja-JP"}):
+        assert normalize_settings_payload(
+            {"windows_ocr_language": invalid}, region_opacity=40
+        )["windows_ocr_language"] == "ja-JP"
+
+    paths = create_settings_paths(str(tmp_path / "install"), str(tmp_path / "appdata"))
+    normalized = normalize_settings_payload(
+        {"windows_ocr_language": "zh-Hant-TW"}, region_opacity=40
+    )
+    save_settings_data(paths, normalized)
+    loaded, _source = load_settings_data(paths)
+    assert normalize_settings_payload(loaded, region_opacity=40)[
+        "windows_ocr_language"
+    ] == "zh-Hant-TW"

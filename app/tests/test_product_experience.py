@@ -21,6 +21,76 @@ from openai_connection_check import LunaConnectionResult
 from remote_model_discovery import ModelDiscoveryResult
 
 
+@pytest.mark.parametrize("language", ["zh-TW", "en", "ja"])
+def test_manga_text_direction_setting_is_live_and_persisted(controller, qtbot, language):
+    controller.set_ui_language(language, persist=False)
+    controller.toggle_settings_window()
+    settings = controller.settings_window
+    settings.settings_tabs.setCurrentIndex(1)
+    combo = settings.cmb_manga_text_direction
+    assert combo.currentData() == "horizontal"
+    assert settings.lbl_manga_text_direction.text()
+    assert combo.toolTip()
+    generation = controller.scan_generation
+    combo.setCurrentIndex(combo.findData("vertical"))
+    assert controller.manga_text_direction == "vertical"
+    assert controller.overlay.manga_text_direction == "vertical"
+    assert controller.get_settings_payload()["manga_text_direction"] == "vertical"
+    assert controller.scan_generation == generation
+    settings.sync_from_controller()
+    assert combo.currentData() == "vertical"
+    screenshot_dir = os.environ.get("CLOUDHIME_VERTICAL_SCREENSHOT_DIR")
+    if screenshot_dir:
+        destination = Path(screenshot_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        from PySide6.QtWidgets import QScrollArea
+        for area in settings.findChildren(QScrollArea):
+            if area.widget() is not None and area.widget().isAncestorOf(combo):
+                area.ensureWidgetVisible(combo, 20, 80)
+        qtbot.wait(30)
+        assert settings.grab().save(str(destination / f"settings-vertical-{language}.png"))
+
+
+@pytest.mark.parametrize("language", ["zh-TW", "en", "ja"])
+def test_manga_mode_setting_updates_worker_and_invalidates_scan(controller, qtbot, language):
+    controller.set_ui_language(language, persist=False)
+    controller.toggle_settings_window()
+    view = controller.settings_window
+    view.settings_tabs.setCurrentIndex(1)
+    qtbot.wait(50)
+    assert view.chk_manga_mode.text()
+    assert view.chk_manga_mode.toolTip()
+    assert view.chk_manga_mode.isVisible()
+    assert view.chk_manga_mode.isChecked() is True
+    previous_generation = controller.scan_generation
+    screenshot_dir = os.environ.get("CLOUDHIME_MANGA_SETTING_SCREENSHOT_DIR")
+    if screenshot_dir and language == "zh-TW":
+        destination = Path(screenshot_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        assert view.grab().save(str(destination / "settings-manga-zh-TW-checked.png"))
+        controller.set_theme_mode("dark")
+        qtbot.wait(50)
+        assert view.grab().save(str(destination / "settings-manga-zh-TW-dark-checked.png"))
+        controller.set_theme_mode("light")
+        qtbot.wait(50)
+
+    view.chk_manga_mode.click()
+
+    assert controller.manga_mode_enabled is False
+    assert controller.worker.manga_mode_enabled is False
+    assert controller.scan_generation == previous_generation + 1
+    assert controller.get_settings_payload()["manga_mode_enabled"] is False
+    view.sync_from_controller()
+    assert view.chk_manga_mode.isChecked() is False
+    if screenshot_dir:
+        destination = Path(screenshot_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        assert view.grab().save(str(destination / f"settings-manga-{language}.png"))
+        controller.set_theme_mode("dark")
+        qtbot.wait(50)
+        assert view.grab().save(str(destination / f"settings-manga-{language}-dark.png"))
+
+
 @pytest.mark.parametrize("language,expected", [
     ("zh-TW", "翻成繁體中文"), ("en", "Translate to English"), ("ja", "日本語に翻訳"),
 ])

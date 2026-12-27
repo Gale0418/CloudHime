@@ -1119,6 +1119,39 @@ def test_stderr_truncated_to_2000_chars_in_detail(fake_assets):
     assert len(state.detail) <= 2000 + len("process_exited: ")  # 允許 detail 含 code 前綴
 
 
+@pytest.mark.parametrize(
+    "stderr_lines",
+    [
+        ["\x1b[32m啟動提示\x1b[0m\n", "\x1b[31m致命錯誤: runtime-test-key 無法載入模型\x1b[0m\n"],
+        [
+            "啟動參數 runtime-test-key\n",
+            *[f"startup diagnostic {index}: " + "x" * 180 + "\n" for index in range(16)],
+            "\x1b[31m致命錯誤: runtime-test-key 無法載入模型\x1b[0m\n",
+        ],
+    ],
+    ids=["short", "long"],
+)
+def test_health_timeout_keeps_redacted_final_stderr_with_unicode_and_ansi(fake_assets, stderr_lines):
+    proc = FakeProcess(returncode=None, stderr_lines=stderr_lines)
+    runtime = LocalVisionRuntime(
+        assets=fake_assets,
+        popen_factory=FakePopen([proc]),
+        urlopen=_make_health_urlopen([False]),
+        port_allocator=_port_allocator(43123),
+        sleep=_no_sleep,
+        health_retries=1,
+        asset_minimum_bytes=_TEST_MIN,
+        api_key_factory=lambda: "runtime-test-key",
+    )
+
+    state = runtime.start()
+
+    assert state.name == "failed"
+    assert state.detail.endswith("\x1b[31m致命錯誤: [REDACTED] 無法載入模型\x1b[0m\n")
+    assert "runtime-test-key" not in state.detail
+    assert len(state.detail) <= 2000 + len("health_timeout: ")
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # 9. VisionRuntimeState 基本結構
 # ──────────────────────────────────────────────────────────────────────────────

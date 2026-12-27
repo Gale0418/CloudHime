@@ -658,8 +658,12 @@ def ui_language_options(source: Any = None) -> list[tuple[str, str]]:
 
 def detect_source_language(text: Any) -> str:
     text = str(text or "")
-    if HAS_CJK_PATTERN.search(text):
+    # Han characters alone occur in both Chinese and Japanese. Let the
+    # translation service detect that ambiguous case instead of forcing ja.
+    if re.search(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d]", text):
         return "ja"
+    if HAS_CJK_PATTERN.search(text):
+        return "auto"
     ascii_letters = sum(ch.isascii() and ch.isalpha() for ch in text)
     if ascii_letters >= max(2, len(text.replace(" ", "")) * 0.4):
         return "en"

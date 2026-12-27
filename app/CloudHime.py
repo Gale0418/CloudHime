@@ -150,11 +150,15 @@ def startup_log(stage, detail=""):
 from cloudhime_core import is_valid_content, needs_cjk_tight_join, merge_horizontal_lines
 from cloudhime_workers import OCRWorker
 from packaged_functional_smoke import run_packaged_functional_smoke
+from packaged_layout_smoke import run_packaged_layout_smoke
 
 from cloudhime_ui import Controller, OverlayWindow
 
 PACKAGED_IMPORT_SMOKE_ENV = "CLOUDHIME_PACKAGED_IMPORT_SMOKE"
 PACKAGED_IMPORT_SMOKE_MODULES = (
+    "cv2",
+    "shiboken6",
+    "opencc",
     "ddgs",
     "lxml",
     "primp",
@@ -167,15 +171,39 @@ def run_packaged_import_smoke():
     if os.environ.get(PACKAGED_IMPORT_SMOKE_ENV) != "1":
         return False
     for module_name in PACKAGED_IMPORT_SMOKE_MODULES:
-        __import__(module_name)
+        module = __import__(module_name)
+        if module_name == "shiboken6" and not callable(getattr(module, "getCppPointer", None)):
+            raise ImportError("shiboken6.getCppPointer is required by the packaged UI")
+        if module_name == "shiboken6":
+            from PySide6.QtCore import QObject
+
+            probe = QObject()
+            try:
+                pointers = tuple(int(pointer) for pointer in module.getCppPointer(probe))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("shiboken6.getCppPointer returned invalid pointer values") from exc
+            if not pointers or any(pointer <= 0 for pointer in pointers):
+                raise RuntimeError("shiboken6.getCppPointer returned no valid C++ pointer")
+        if module_name == "opencc":
+            converted = module.OpenCC("s2t").convert("简体中文")
+            if converted != "簡體中文":
+                raise RuntimeError("OpenCC s2t conversion smoke check failed")
     return True
 
 if __name__ == "__main__":
+    packaged_layout_exit = run_packaged_layout_smoke()
+    if packaged_layout_exit is not None:
+        sys.exit(packaged_layout_exit)
     packaged_functional_exit = run_packaged_functional_smoke()
     if packaged_functional_exit is not None:
         sys.exit(packaged_functional_exit)
     if run_packaged_import_smoke():
         sys.exit(0)
+    lifecycle_result = None
+    if os.environ.get("CLOUDHIME_PACKAGED_LIFECYCLE_SMOKE") == "1":
+        from packaged_lifecycle_smoke import lifecycle_result_path, run_packaged_lifecycle_smoke
+
+        lifecycle_result = lifecycle_result_path()
     startup_log("main start")
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), "assets", "cloudhime_logo.png")))
@@ -187,10 +215,18 @@ if __name__ == "__main__":
     
     overlay = OverlayWindow()
     startup_log("OverlayWindow created")
+    if lifecycle_result is not None:
+        # Keep the ordinary packaged startup path, while asking Qt not to map
+        # native windows onto the user's desktop during this opt-in smoke.
+        overlay.setAttribute(Qt.WA_DontShowOnScreen, True)
     overlay.show()
     startup_log("OverlayWindow shown")
     ctrl = Controller(overlay)
     startup_log("Controller created")
+    if lifecycle_result is not None:
+        ctrl.setAttribute(Qt.WA_DontShowOnScreen, True)
     ctrl.show()
     startup_log("Controller shown")
+    if lifecycle_result is not None:
+        sys.exit(run_packaged_lifecycle_smoke(app, ctrl, lifecycle_result))
     sys.exit(app.exec())

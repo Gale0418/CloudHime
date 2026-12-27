@@ -37,13 +37,14 @@ def _is_conflicting_root_icu_binary(entry):
 ddgs_engine_hiddenimports = collect_submodules("ddgs.engines")
 fake_useragent_datas = collect_data_files("fake_useragent")
 certifi_datas = collect_data_files("certifi")
+opencc_datas = collect_data_files("opencc_data")
 
 
 a = Analysis(
     ['CloudHime.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets', 'assets'), ('dictionary.json', '.'), ('LICENSE', '.'), ('NOTICE', '.'), ('AUTHORS.md', '.'), ('BRANDING.md', '.'), ('THIRD_PARTY_NOTICES.md', '.'), ('packaging/third-party-licenses', 'third-party-licenses'), ('build\\runtime', 'runtime'), ('build\\provenance', 'provenance'), ('build\\provenance-dependency-licenses', 'dependency-licenses'), ('packaging\\runtime_manifest.py', 'packaging'), *fake_useragent_datas, *certifi_datas],
+    datas=[('assets', 'assets'), ('dictionary.json', '.'), ('LICENSE', '.'), ('NOTICE', '.'), ('AUTHORS.md', '.'), ('BRANDING.md', '.'), ('THIRD_PARTY_NOTICES.md', '.'), ('packaging/third-party-licenses', 'third-party-licenses'), ('build\\runtime', 'runtime'), ('build\\provenance', 'provenance'), ('build\\provenance-dependency-licenses', 'dependency-licenses'), ('packaging\\runtime_manifest.py', 'packaging'), *fake_useragent_datas, *certifi_datas, *opencc_datas],
     hiddenimports=['winrt.windows.foundation', 'winrt.windows.foundation.collections', 'winrt.windows.media.ocr', 'winrt.windows.globalization', 'winrt.windows.graphics.imaging', 'winrt.windows.storage.streams', 'ddgs', 'ddgs.ddgs', 'lxml.html', 'lxml.etree', *ddgs_engine_hiddenimports],
     hookspath=[],
     hooksconfig={},

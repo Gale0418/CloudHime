@@ -142,6 +142,26 @@ def test_committed_py310_locks_include_anyio_marker_dependency():
         assert "exceptiongroup" in contract.read_lock(ROOT / filename)
 
 
+def test_pure_python_opencc_dependencies_are_locked_with_supplied_wheel_hashes():
+    expected = {
+        "opencc-py": "ffdfd8cec7cd7661fcf959188c37b59e9e9bf9cea6c6a60b777396fb3117568f",
+        "opencc-data": "60aa561acd3f0a122fad71ba141356a877bb3305c72573177c76ecb0b26e26ef",
+    }
+    for filename in ("requirements.txt", "requirements-ci.txt"):
+        requirements = contract.read_requirements(ROOT / filename)
+        assert {name: requirements[name] for name in expected} == {
+            name: "1.4.2" for name in expected
+        }
+    for filename in (
+        "requirements-lock-win-amd64-py310.txt",
+        "requirements-ci-lock-win-amd64-py310.txt",
+    ):
+        lock = contract.read_lock(ROOT / filename)
+        for name, expected_hash in expected.items():
+            assert lock[name]["version"] == "1.4.2"
+            assert lock[name]["hashes"] == {expected_hash}
+
+
 def _requirements(tmp_path: Path, content: str = "alpha-pkg==1.0.0\n") -> Path:
     path = tmp_path / "requirements.txt"
     path.write_text(content, encoding="utf-8")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from model_catalog import (
+    GOOGLE_FREE_MODEL_IDS,
     MODEL_BY_ID,
     MODEL_CATALOG,
     LOCAL_MODEL_IDS,
@@ -28,6 +29,11 @@ def test_worker_and_provider_surfaces_use_catalog_models():
     assert all(model_id in MODEL_BY_ID for _, model_id in WORKER_MODEL_CHOICES)
     assert all(model_id in MODEL_BY_ID for model_id in REMOTE_TRANSLATION_MODEL_IDS)
     assert all(model_id not in LOCAL_MODEL_IDS for model_id in REMOTE_TRANSLATION_MODEL_IDS)
+    assert REMOTE_TRANSLATION_MODEL_IDS == GOOGLE_FREE_MODEL_IDS == (
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+    )
+    assert not any(model_id.startswith("gemini-") for model_id in WORKER_MODEL_IDS)
     assert 'gemma-3-1b-it' not in REMOTE_TRANSLATION_MODEL_IDS
     assert 'gemma-3-27b-it' not in REMOTE_TRANSLATION_MODEL_IDS
     assert 'gemma-3-1b-it' not in WORKER_MODEL_IDS
@@ -88,6 +94,13 @@ def test_catalog_ui_selection_and_sampling_policy_are_explicit():
     assert gemma_3_27b.ui_selectable is False
     assert gemma_3_27b.lifecycle != "stable"
     assert gemma_3_27b.structured_json is False
+
+    assert all(not get_model_spec(model_id).ui_selectable for model_id in (
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-pro",
+        "gemini-3.1-flash-lite",
+    ))
 
     for spec in MODEL_CATALOG:
         assert spec.model_id != "gemma-3-1b-it"

@@ -263,6 +263,52 @@ def test_output_content_form_is_supported_and_region_schema_is_sent(monkeypatch)
     assert result[0].translation == "譯文"
 
 
+def test_interpret_regions_parses_thirteen_unique_ids_with_bounded_output_budget(
+    monkeypatch,
+):
+    hints = [
+        {"id": index, "x": index * 10, "y": 0, "w": 8, "h": 8, "text": f"OCR {index}"}
+        for index in range(13)
+    ]
+    response_text = json.dumps(
+        {
+            "regions": [
+                {
+                    "id": hint["id"],
+                    "source_text": hint["text"],
+                    "translation": f"譯文{hint['id']}",
+                    "confidence": 0.9,
+                }
+                for hint in reversed(hints)
+            ]
+        },
+        ensure_ascii=False,
+    )
+    body = json.dumps(
+        {"status": "completed", "output_text": response_text},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    captured = {}
+    install_response(monkeypatch, body, captured)
+    provider = OpenAITranslationProvider(openai_api_key="secret")
+
+    results = provider.interpret_regions(
+        [{"inline_data": {"mime_type": "image/png", "data": "abc"}}],
+        hints,
+        image_width=160,
+        image_height=80,
+    )
+
+    payload = json.loads(captured["request"].data.decode("utf-8"))
+    assert payload["max_output_tokens"] == 3584
+    assert payload["text"]["format"]["type"] == "json_schema"
+    assert [result.id for result in results] == list(reversed(range(13)))
+    assert len({result.id for result in results}) == 13
+    assert [result.translation for result in results] == [
+        f"譯文{index}" for index in reversed(range(13))
+    ]
+
+
 def test_screenshot_payloads_disable_reasoning(monkeypatch):
     captured = {}
     image_parts = [{"inline_data": {"mime_type": "image/png", "data": "abc"}}]

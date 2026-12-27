@@ -240,6 +240,7 @@ def _make_worker_for_persistent_route(cache):
     from cloudhime_workers import OCRWorker
 
     worker = OCRWorker.__new__(OCRWorker)
+    worker.cc = None  # Mirror initialization when optional OpenCC is unavailable.
     worker.persistent_translation_cache = cache
     worker.translation_target_lang = "zh-TW"
     worker.knowledge_revision_token = "knowledge-pack:none"
@@ -344,6 +345,44 @@ def test_worker_persists_primary_result_and_hits_it_after_restart(tmp_path):
     assert second_result.provider == "gemma"
     assert second_result.from_cache is True
     assert second_calls == []
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("target", ["zh-TW", "en"])
+@pytest.mark.parametrize("with_converter", [False, True])
+def test_cache_hits_convert_only_the_return_copy(tmp_path, target, batch, with_converter):
+    cache_path = tmp_path / "translation-cache.json"
+    writer = _make_worker_for_persistent_route(PersistentTranslationCache(cache_path))
+    writer.translation_target_lang = target
+    source = ["第一の手紙", "第二の手紙"] if batch else ["第一の手紙"]
+    messages = ["读完第一封信", "读完第二封信"] if target == "zh-TW" else ["Read the first letter", "Read the second letter"]
+    values = messages[:len(source)]
+    if batch:
+        writer.translate_text_gemma_with_provider = lambda _: ("\n".join(values), "gemma")
+        assert writer.translate_text_batch_with_provider(source) == (values, "gemma")
+    else:
+        writer._translate_text_gemma_result = lambda _: TranslationResult(
+            text=values[0], provider="gemma", model="gemma-4-31b-it"
+        )
+        assert writer._translate_text_preferred_result(source[0]).text == values[0]
+    original = cache_path.read_bytes()
+
+    class Converter:
+        def convert(self, text):
+            assert target == "zh-TW"
+            return text.replace("读", "讀")
+
+    for use_converter in (with_converter, False):
+        reader = _make_worker_for_persistent_route(PersistentTranslationCache(cache_path))
+        reader.translation_target_lang = target
+        reader.cc = Converter() if use_converter else None
+        expected = [v.replace("读", "讀") for v in values] if use_converter and target == "zh-TW" else values
+        if batch:
+            assert reader.translate_text_batch_with_provider(source) == (expected, "gemma")
+        else:
+            hit = reader._translate_text_preferred_result(source[0])
+            assert (hit.text, hit.provider, hit.from_cache) == (expected[0], "gemma", True)
+        assert cache_path.read_bytes() == original
 
 
 def test_worker_does_not_persist_google_fallback_for_local_or_remote_request(tmp_path):

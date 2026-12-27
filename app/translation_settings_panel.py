@@ -172,8 +172,8 @@ class _ProviderChoiceRow(QFrame):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(13, 10, 13, 10)
+        layout.setSpacing(10)
 
         self.radio = QRadioButton()
         self.radio.setObjectName(f"providerChoice_{self.provider_id}")
@@ -362,6 +362,10 @@ class TranslationSettingsPanel(QWidget):
             name_label.setObjectName(f"providerName_{provider_id}")
             status_label = QLabel("")
             status_label.setObjectName(f"providerStatus_{provider_id}")
+            # The disclosure header already exposes this provider and status.
+            # Keep only the body details that add a next step or diagnostics.
+            name_label.setVisible(False)
+            status_label.setVisible(False)
             detail_label = QLabel("")
             detail_label.setObjectName(f"providerDetail_{provider_id}")
             detail_label.setWordWrap(True)
@@ -704,6 +708,7 @@ class TranslationSettingsPanel(QWidget):
         online_layout.setSpacing(6)
         self.lbl_online_gemma = QLabel("")
         self.lbl_online_gemma.setObjectName("onlineGemmaHeading")
+        self.lbl_online_gemma.setVisible(False)
         online_layout.addWidget(self.lbl_online_gemma)
         self.chk_online_gemma_enabled = QCheckBox("")
         self.chk_online_gemma_enabled.toggled.connect(self.on_online_gemma_enabled_changed)
@@ -733,6 +738,7 @@ class TranslationSettingsPanel(QWidget):
         luna_layout.setSpacing(6)
         self.lbl_luna = QLabel("")
         self.lbl_luna.setObjectName("lunaHeading")
+        self.lbl_luna.setVisible(False)
         luna_layout.addWidget(self.lbl_luna)
         self.chk_luna_enabled = QCheckBox("")
         self.chk_luna_enabled.toggled.connect(self.on_luna_enabled_changed)
@@ -749,6 +755,9 @@ class TranslationSettingsPanel(QWidget):
         self.btn_luna_api_key_visible = QPushButton()
         self.btn_luna_api_key_visible.setObjectName("toggleLunaApiKey")
         self.btn_luna_api_key_visible.setCursor(Qt.PointingHandCursor)
+        self.btn_luna_api_key_visible.setMinimumWidth(60)
+        self.btn_luna_api_key_visible.setFixedHeight(34)
+        self.btn_luna_api_key_visible.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_luna_api_key_visible.clicked.connect(self.toggle_luna_api_key_visible)
         luna_key_row.addWidget(self.btn_luna_api_key_visible)
         luna_layout.addLayout(luna_key_row)
@@ -889,19 +898,19 @@ class TranslationSettingsPanel(QWidget):
             "zh-TW": {
                 "google": "Google 翻譯會收到辨識文字，需要網路。若另啟用雲端 OCR，也會送出畫面影像。",
                 "local_gemma": "模型可在電腦上處理；首次使用可能需下載。啟用雲端 OCR 或設定遠端端點時，內容仍會送出。",
-                "online_gemma": "翻譯文字或畫面會送往 Google。需自己的 Google API 金鑰，用量與額度依帳戶設定。",
+                "online_gemma": "翻譯文字或畫面會送往 Google，需自己的 API 金鑰。免費服務可能使用內容與回覆改善產品，並由人工審閱；實際處理依地區及條款而異。用量與額度依帳戶設定。",
                 "luna": "翻譯文字或畫面會送往 OpenAI。需自己的 OpenAI API 金鑰，用量與額度依帳戶設定。",
             },
             "en": {
                 "google": "Google Translate receives recognized text and needs internet access. Cloud OCR also sends screen images when enabled.",
                 "local_gemma": "Models can run on your computer; first use may require a download. Cloud OCR or a remote endpoint still sends content off this device.",
-                "online_gemma": "Translation text or images go to Google. Bring your own Google API key; usage and limits depend on your account.",
+                "online_gemma": "Translation text or images go to Google; your own API key is required. Free services may use content and responses to improve products and have people review them, depending on region and terms. Usage and limits depend on your account.",
                 "luna": "Translation text or images go to OpenAI. Bring your own OpenAI API key; usage and limits depend on your account.",
             },
             "ja": {
                 "google": "認識した文字を Google 翻訳に送信します。ネット接続が必要です。クラウド OCR を有効にすると画像も送信されます。",
                 "local_gemma": "モデルは端末で動作できます。初回はダウンロードが必要な場合があります。クラウド OCR やリモート接続先には内容が送信されます。",
-                "online_gemma": "翻訳する文字や画像を Google に送信します。ご自身の Google API キーが必要です。利用量と制限はアカウントの設定によります。",
+                "online_gemma": "翻訳する文字や画像を Google に送信します。ご自身の API キーが必要です。無料サービスでは内容や回答が製品の改善や人による確認に使われる場合があり、地域や規約によって異なります。利用量と制限はアカウントの設定によります。",
                 "luna": "翻訳する文字や画像を OpenAI に送信します。ご自身の OpenAI API キーが必要です。利用量と制限はアカウントの設定によります。",
             },
         }
@@ -1059,6 +1068,9 @@ class TranslationSettingsPanel(QWidget):
             self._setup_reveal_timer = QTimer(self)
             self._setup_reveal_timer.setSingleShot(True)
             self._setup_reveal_timer.timeout.connect(self._reveal_provider_setup)
+        # Make the newly requested key immediately reachable; the queued pass
+        # below still corrects the scroll position after Qt settles the layout.
+        self._reveal_provider_setup()
         self._setup_reveal_timer.start(0)
 
     def _reveal_provider_setup(self):
@@ -1788,27 +1800,27 @@ class TranslationSettingsPanel(QWidget):
 
         self.lbl_translate.setText(localized("Translation", "翻譯引擎", "翻訳"))
         self.lbl_translate_hint.setText(
-            localized("Start with Google Translate, without a translation API key. Choose a local or online AI engine when you need one! (◍•ᴗ•◍)",
-                      "第一次先試 Google 翻譯，不用準備翻譯金鑰。需要 AI 時，再選本機或線上引擎喔！ (◍•ᴗ•◍)",
-                      "まずは翻訳キー不要の Google 翻訳を試せます。必要に応じて端末内やオンラインの AI を選んでね (◍•ᴗ•◍)")
+            localized("You can change the engine at any time.",
+                      "翻譯引擎可以隨時更換。",
+                      "翻訳エンジンはいつでも変更できます。")
         )
-        self.lbl_translate_mode.setText(localized("Provider", "翻譯來源", "プロバイダー"))
+        self.lbl_translate_mode.setText(localized("Choose an engine", "選擇引擎", "エンジンを選択"))
         provider_copy = {
             "google": (
-                ("Google Translate", "Try first · internet required · no translation key (・ω・)") if is_en
-                else (("Google 翻訳", "まず試す · ネット接続が必要 · 翻訳キー不要 (・ω・)") if is_ja else ("Google 翻譯", "先試一次・需網路・不用翻譯金鑰 (・ω・)"))
+                ("Google Translate", "No API key · internet required") if is_en
+                else (("Google 翻訳", "翻訳キー不要 · ネット接続が必要") if is_ja else ("Google 翻譯", "免 API Key・需網路"))
             ),
             "local_gemma": (
-                ("Local Gemma", "Run on your computer · prepare the model first (๑•̀ㅂ•́)و") if is_en
-                else (("ローカル Gemma", "端末で翻訳 · モデルの準備が必要 (๑•̀ㅂ•́)و") if is_ja else ("本機 Gemma", "在電腦上翻譯・先準備模型 (๑•̀ㅂ•́)و"))
+                ("Local Gemma", "Runs on this PC · model download may be needed") if is_en
+                else (("ローカル Gemma", "端末内で動作 · モデルの準備が必要") if is_ja else ("本機 Gemma", "在電腦上運作・可能需要下載模型"))
             ),
             "online_gemma": (
-                ("Online Gemma", "Text + images · your Google API key (｡•ㅅ•｡)") if is_en
-                else (("Online Gemma", "文字と画像 · Google API キーが必要 (｡•ㅅ•｡)") if is_ja else ("線上 Gemma", "文字與圖片・需 Google API 金鑰 (｡•ㅅ•｡)"))
+                ("Online Gemma", "One Google API key · 26B and 31B models") if is_en
+                else (("Online Gemma", "Google API キー 1 つ · 26B／31B モデル") if is_ja else ("線上 Gemma", "單一 Google API Key・26B／31B 模型"))
             ),
             "luna": (
-                ("Luna", "Text + images · your OpenAI API key (｡•ㅅ•｡)") if is_en
-                else (("Luna", "文字と画像 · OpenAI API キーが必要 (｡•ㅅ•｡)") if is_ja else ("Luna", "文字與圖片・需 OpenAI API 金鑰 (｡•ㅅ•｡)"))
+                ("Luna", "OpenAI API key required") if is_en
+                else (("Luna", "OpenAI API キーが必要") if is_ja else ("Luna", "需 OpenAI API 金鑰"))
             ),
         }
         for provider_id, (name, description) in provider_copy.items():
@@ -1957,15 +1969,35 @@ class TranslationSettingsPanel(QWidget):
 
     def update_translate_summary(self):
         health = self._provider_health()
-        self.lbl_translate_summary.setText(health.summary)
+        self.update_provider_status_rows()
+        summary = health.summary
+        summary_tone = health.tone
+        pending_provider = getattr(self.controller, "pending_translation_provider_id", None)
+        selected = self._selected_provider_id
+        pending_status = (
+            self.provider_choice_rows[pending_provider].status_label.text()
+            if pending_provider in self.provider_choice_rows
+            else ""
+        )
+        needs_setup_statuses = {"Needs setup", "需要設定", "設定が必要"}
+        if (
+            pending_provider == selected
+            and pending_status in needs_setup_statuses
+            and not self._model_availability_checking
+            and not self._luna_connection_checking
+            and health.tone != "danger"
+        ):
+            provider_name = self.provider_choice_rows[pending_provider].name_label.text()
+            summary = f"{provider_name} · {pending_status}"
+            summary_tone = "accent"
+        self.lbl_translate_summary.setText(summary)
         self.lbl_translate_health_detail.setText(health.detail)
         self.lbl_translate_health_detail.setVisible(bool(health.detail))
-        self.lbl_translate_summary.setProperty("healthTone", health.tone)
+        self.lbl_translate_summary.setProperty("healthTone", summary_tone)
         theme_mode = self._theme_mode
-        summary_kind = "danger" if health.tone == "danger" else "accent"
+        summary_kind = "danger" if summary_tone == "danger" else "accent"
         self.lbl_translate_summary.setStyleSheet(resolve_theme(theme_mode).pill_qss(summary_kind))
         self.lbl_translate_summary.setToolTip(health.detail)
-        self.update_provider_status_rows()
 
     def set_key_save_warning(self, message):
         self.lbl_key_save_warning.setText(message)
@@ -2148,12 +2180,20 @@ class TranslationSettingsPanel(QWidget):
             f"QFrame#translationCardHost {{ background-color: {card_bg}; border: 1px solid {theme.panel_border}; "
             f"border-top-color: {card_highlight}; border-bottom: 2px solid {card_edge}; border-radius: 16px; }}"
         )
+        scroll_handle = (
+            theme.border if theme.key == "high_contrast"
+            else ("rgba(173, 154, 255, 120)" if theme.key == "dark" else "rgba(126, 102, 218, 110)")
+        )
+        scroll_hover = (
+            theme.accent if theme.key == "high_contrast"
+            else ("#AD9AFF" if theme.key == "dark" else "#7052D6")
+        )
         self.translation_scroll_area.setStyleSheet(
             "QScrollArea#translationSettingsScrollArea { background: transparent; border: none; }"
             " QWidget#qt_scrollarea_viewport { background: transparent; border: none; }"
-            f" QScrollBar:vertical {{ background: {theme.control_bg}; width: 10px; margin: 4px 2px; border: none; }}"
-            f" QScrollBar::handle:vertical {{ background: {theme.border}; min-height: 32px; border-radius: 5px; }}"
-            f" QScrollBar::handle:vertical:hover {{ background: {theme.accent}; }}"
+            " QScrollBar:vertical { background: transparent; width: 7px; margin: 4px 1px; border: none; }"
+            f" QScrollBar::handle:vertical {{ background: {scroll_handle}; min-height: 32px; border-radius: 3px; }}"
+            f" QScrollBar::handle:vertical:hover {{ background: {scroll_hover}; }}"
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; border: none; }"
             " QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
         )
@@ -2204,37 +2244,55 @@ class TranslationSettingsPanel(QWidget):
             "line-height: 1.2; margin-top: 2px;"
         )
 
-        provider_surface = theme.get("provider_surface", theme.input_bg)
-        provider_border = theme.get("provider_border", theme.border)
+        is_hc = theme.key == "high_contrast"
+        is_dark = theme.key == "dark"
+        provider_surface = (
+            theme.get("provider_surface", theme.input_bg) if is_hc
+            else ("rgba(34, 34, 66, 178)" if is_dark else "rgba(255, 255, 255, 198)")
+        )
+        provider_border = (
+            theme.get("provider_border", theme.border) if is_hc
+            else ("rgba(154, 140, 222, 92)" if is_dark else "rgba(146, 128, 214, 92)")
+        )
         provider_top = theme.get("provider_top_highlight", theme.border)
         provider_edge = theme.get("provider_bottom_edge", theme.border)
-        nested_surface = theme.get("nested_model_surface", theme.input_bg)
-        nested_border = theme.get("nested_model_border", theme.border)
+        nested_surface = (
+            theme.get("nested_model_surface", theme.input_bg) if is_hc
+            else ("rgba(42, 42, 78, 160)" if is_dark else "rgba(246, 243, 255, 196)")
+        )
+        nested_border = (
+            theme.get("nested_model_border", theme.border) if is_hc
+            else ("rgba(164, 148, 232, 86)" if is_dark else "rgba(148, 130, 218, 86)")
+        )
         provider_metadata = theme.get("provider_metadata", theme.subtext)
         provider_selection_accent = (
-            "#AD9AFF" if theme.key == "dark"
+            "#AD9AFF" if is_dark
             else "#7052D6" if theme.key == "light"
             else theme.accent
         )
+        provider_hover_border = (
+            theme.accent if is_hc
+            else ("#F2CA6B" if is_dark else "#D8AF56")
+        )
         provider_selection_soft = (
-            "rgba(173, 154, 255, 42)" if theme.key == "dark"
-            else "rgba(112, 82, 214, 30)" if theme.key == "light"
+            "rgba(146, 120, 242, 54)" if is_dark
+            else "rgba(118, 88, 224, 28)" if theme.key == "light"
             else theme.accent_soft
         )
         self.mode_buttons.setStyleSheet("QWidget#providerChoiceRows { background: transparent; border: none; }")
         provider_row_style = (
             f"QFrame#providerChoiceRow_google, QFrame#providerChoiceRow_local_gemma, "
             f"QFrame#providerChoiceRow_online_gemma, QFrame#providerChoiceRow_luna {{ "
-            f"background-color: {provider_surface}; border: 1px solid {provider_border}; border-radius: 8px; }}"
+            f"background-color: {provider_surface}; border: 1px solid {provider_border}; border-radius: 12px; }}"
             f" QFrame#providerChoiceRow_google:hover, QFrame#providerChoiceRow_local_gemma:hover, "
-            f"QFrame#providerChoiceRow_online_gemma:hover, QFrame#providerChoiceRow_luna:hover {{ border-color: {provider_selection_accent}; }}"
+            f"QFrame#providerChoiceRow_online_gemma:hover, QFrame#providerChoiceRow_luna:hover {{ border-color: {provider_hover_border}; }}"
             f" QFrame#providerChoiceRow_google[selected=\"true\"], QFrame#providerChoiceRow_local_gemma[selected=\"true\"], "
             f"QFrame#providerChoiceRow_online_gemma[selected=\"true\"], QFrame#providerChoiceRow_luna[selected=\"true\"] {{ "
             f"background-color: {provider_selection_soft}; border: 2px solid {provider_selection_accent}; }}"
-            f" QRadioButton {{ background: transparent; color: {theme.text}; font-size: 13px; border:2px solid transparent; border-radius:4px; }}"
+            f" QRadioButton {{ background: transparent; color: {theme.text}; font-size: 13px; border:2px solid transparent; border-radius:6px; }}"
             f" QRadioButton:focus {{ border:2px solid {theme.focus}; }}"
-            f" QRadioButton::indicator {{ width:14px; height:14px; border:2px solid {provider_selection_accent}; border-radius:9px; background:transparent; }}"
-            f" QRadioButton::indicator:checked {{ background:{provider_selection_accent}; border-color:{provider_selection_accent}; }}"
+            f" QRadioButton::indicator {{ width:15px; height:15px; border:2px solid {provider_selection_accent}; border-radius:9px; background:transparent; }}"
+            f" QRadioButton::indicator:checked {{ background:{provider_selection_accent}; border-color:{provider_hover_border}; }}"
         )
         for row in self.provider_choice_rows.values():
             row.setStyleSheet(provider_row_style)
@@ -2247,12 +2305,15 @@ class TranslationSettingsPanel(QWidget):
             row.status_label.setStyleSheet(self._status_label_style(theme, size=10))
             self._apply_status_tone(row.status_label, row.status_label.text())
 
+        celestial_input_bg = (
+            theme.input_bg if is_hc
+            else ("rgba(34, 34, 66, 214)" if is_dark else "rgba(255, 255, 255, 236)")
+        )
         self.input_api_key.setStyleSheet(
-            f"QLineEdit {{ background-color: {theme.input_bg}; color: {theme.text}; border: 1px solid {theme.border}; "
-            f"border-top-color: {card_highlight}; border-bottom: 2px solid {card_edge}; "
-            f"border-radius: 6px; padding: 7px; font-size: 13px; }}"
-            f" QLineEdit:hover {{ border-color: {theme.accent}; border-top-color: {card_highlight}; }}"
-            f" QLineEdit:focus {{ border: 2px solid {theme.focus}; padding: 6px; }}"
+            f"QLineEdit {{ background-color: {celestial_input_bg}; color: {theme.text}; border: 1px solid {provider_border}; "
+            f"border-radius: 9px; padding: 7px 10px; font-size: 13px; }}"
+            f" QLineEdit:hover {{ border-color: {provider_selection_accent}; }}"
+            f" QLineEdit:focus {{ border: 2px solid {theme.focus}; padding: 6px 9px; }}"
             f" QLineEdit:disabled {{ background-color: {theme.control_disabled_bg}; color: {theme.control_disabled_fg}; border-color: {theme.control_disabled_bg}; }}"
         )
         self.btn_api_key_visible.setStyleSheet(theme.jelly_button_qss(radius=8))

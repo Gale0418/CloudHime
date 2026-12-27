@@ -9,6 +9,8 @@ set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%ProgramF
 set "APP_NAME=CloudHime"
 set "DIST_DIR=dist\%APP_NAME%"
 set "RUNTIME_STAGE=build\runtime"
+rem Keep PyInstaller's --clean confined to this build workspace. SETLOCAL restores any caller value.
+set "PYINSTALLER_CONFIG_DIR=%CD%\build\pyinstaller-cache"
 set "BUILD_EXIT_CODE=0"
 set "BUILD_PYTHON_PROBE="
 set "PYTHON=py -3.10-64"
@@ -158,7 +160,7 @@ if errorlevel 1 (
 set "CLOUDHIME_PACKAGED_IMPORT_SMOKE=1"
 "%DIST_DIR%\CloudHime.exe" >nul 2>&1
 if errorlevel 1 (
-  echo Frozen DDGS import smoke failed.
+  echo Frozen dependency import smoke failed.
   goto :failure
 )
 set "CLOUDHIME_PACKAGED_IMPORT_SMOKE="

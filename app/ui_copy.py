@@ -4,6 +4,21 @@ from __future__ import annotations
 import localization
 
 MESSAGES = {
+    'ocr_backend_packaged_availability': {
+        'en': 'Local OCR uses Windows OCR; other local engines are unavailable in this version. Install the required Windows language pack separately.',
+        'ja': 'ローカル OCR には Windows OCR を使用します。このバージョンでは他のローカルエンジンは利用できません。認識に必要な Windows 言語パックは別途インストールしてください。',
+        'zh-TW': '本機 OCR 使用 Windows OCR；此版本無法使用其他本機引擎。辨識所需的 Windows 語言套件請另行安裝。',
+    },
+    'ocr_backend_packaged_unavailable': {
+        'en': 'Unavailable in this packaged version. Previous selections are preserved.',
+        'ja': 'このパッケージ版では利用できません。以前の選択は保持されます。',
+        'zh-TW': '此打包版本無法使用；先前設定會保留。',
+    },
+    'ocr_backend_packaged_summary': {
+        'en': 'Optional OCR engines are inactive in this packaged version; previous selections are preserved.',
+        'ja': 'このパッケージ版では追加 OCR エンジンは無効です。以前の選択は保持されます。',
+        'zh-TW': '此打包版本不會啟用選配 OCR 引擎；先前設定會保留。',
+    },
     'hotkey_conflict_body': {
         'en': 'Failed to register global hotkeys (Error {error}).\nPlease close applications using these keys and restart CloudHime (｡•́︿•̀｡)',
         'ja': 'グローバルホットキーの登録に失敗しました（エラー {error}）。\nキーを使用中の他アプリを終了後、CloudHime を再起動してください (｡•́︿•̀｡)',
@@ -76,6 +91,11 @@ OCR_DETAILS = {
         'en': 'Ready (GPU)',
         'ja': '準備完了 (GPU)',
         'zh-TW': '已就緒 (GPU)',
+    },
+    'OCR packages found; runtime not verified.': {
+        'en': 'OCR packages found; runtime not verified.',
+        'ja': 'OCR パッケージを確認しました。実行環境は未検証です。',
+        'zh-TW': '已找到 OCR 套件；執行環境尚未驗證。',
     },
     'Requires tesseract.exe.': {
         'en': 'Requires tesseract.exe.',

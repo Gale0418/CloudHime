@@ -1,3 +1,6 @@
+from difflib import SequenceMatcher
+import random
+
 import pytest
 
 from knowledge_retrieval import (
@@ -101,3 +104,71 @@ def test_contains_match_recovers_terms_inside_ocr_sentence():
 def test_fuzzy_matching_rejects_oversized_comparisons():
     oversized = entry("a" * 2_000, description=None, source_ids=[])
     assert retrieve(pack(oversized), "a" * 256, fuzzy_threshold=0.1) == ()
+
+
+@pytest.mark.parametrize(
+    "value", [10**400, -(10**400), float("nan"), float("inf"), True],
+    ids=["huge-positive", "huge-negative", "nan", "infinity", "boolean"],
+)
+def test_invalid_fuzzy_threshold_uses_the_public_validation_error(value):
+    with pytest.raises(KnowledgeRetrievalError, match="fuzzy_threshold"):
+        retrieve(pack(entry("abc")), "abc", fuzzy_threshold=value)
+
+
+def test_fuzzy_length_bound_includes_equal_scores_and_zero_threshold():
+    data = pack(entry("abc"))
+    assert retrieve(data, "abXYZ", fuzzy_threshold=0.5)[0].score == 0.5
+    assert retrieve(data, "XYZ", fuzzy_threshold=0)[0].score == 0
+    # All three query characters match, so the length bound is exactly 6 / 8.
+    assert retrieve(pack(entry("abcde")), "abc", fuzzy_threshold=0.75)[0].score == 0.75
+
+
+def test_ranked_aliases_agree_with_exhaustive_sequence_matching():
+    rng = random.Random(4271)
+    alphabet = "ABcdß雪"
+    priority = {"exact": 0, "casefold": 1, "contains": 2, "fuzzy": 3}
+
+    def word():
+        return "".join(rng.choices(alphabet, k=rng.randint(1, 16)))
+
+    def reference(query, term, threshold):
+        q, t = query.casefold(), term.casefold()
+        if query == term:
+            return "exact", 1.0
+        if q == t:
+            return "casefold", 0.98
+        if len(t) >= 2 and t in q:
+            return "contains", round(0.93 + len(t) / len(q) * 0.05, 4)
+        if min(len(q), len(t)) >= 3:
+            score = SequenceMatcher(None, q, t).ratio()
+            if score >= threshold:
+                return "fuzzy", round(score, 4)
+        return None
+
+    for _ in range(80):
+        query = word()
+        threshold = rng.choice([0, 0.5, 0.72, 0.95, 1.0])
+        entries = []
+        expected = []
+        for index in range(12):
+            name = word()
+            aliases = [word(), word(), rng.choice([query, query.lower(), query[:2], word()])]
+            entries.append(entry(name, aliases=aliases, source_ids=[str(index)]))
+            by_folded = {}
+            for term in (name, *aliases):
+                by_folded.setdefault(term.casefold(), term)
+            matches = []
+            for term in by_folded.values():
+                match = reference(query, term, threshold)
+                if match:
+                    kind, score = match
+                    matches.append((priority[kind], -score, term))
+            if matches:
+                rank, neg_score, term = min(matches, key=lambda row: row[:2])
+                expected.append((rank, neg_score, name.casefold(), term, (str(index),)))
+        expected.sort(key=lambda row: row[:3])
+        hits = retrieve(pack(*entries), query, fuzzy_threshold=threshold)
+        assert [
+            (priority[h.match_type], -h.score, h.name.casefold(), h.matched_term, h.source_ids)
+            for h in hits
+        ] == expected[:8]

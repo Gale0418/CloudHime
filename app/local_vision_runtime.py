@@ -477,7 +477,11 @@ class LocalVisionRuntime:
         def _snapshot_stderr() -> str:
             with stderr_lock:
                 snapshot = "".join(stderr_lines)
-            return snapshot[:_STDERR_MAX_CHARS]
+            # Keep the tail: startup logs can be verbose, while the actionable
+            # loader/runtime error is commonly emitted just before timeout.
+            # Lines are redacted by iter_redacted_stderr before they enter the
+            # buffer, so tail truncation cannot expose the launch key.
+            return snapshot[-_STDERR_MAX_CHARS:]
 
         def _snapshot_gpu_offload() -> tuple[int, int]:
             with stderr_lock:

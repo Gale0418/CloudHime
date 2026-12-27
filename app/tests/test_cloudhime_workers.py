@@ -1,9 +1,11 @@
 import threading
 import json
+import time
 from io import BytesIO
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ import pytest
 import cloudhime_workers as workers_module
 from cloudhime_workers import OCRWorker
 from exact_image_cache import ExactImageCache
+from scan_pipeline import ScanErrorCode, ScanOutcome, ScanStage
 
 
 def make_worker_stub():
@@ -31,6 +34,592 @@ def make_worker_stub():
 
     worker._refresh_translation_registry = refresh_registry
     return worker
+
+
+class FakeMssCapture:
+    def __init__(self, virtual_monitor):
+        self.monitors = [virtual_monitor, virtual_monitor]
+        self.grabbed_rects = []
+        self.fail_rects = []
+        self.on_fail = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        return False
+
+    def grab(self, rect):
+        self.grabbed_rects.append(dict(rect))
+        if rect in self.fail_rects:
+            if self.on_fail is not None:
+                self.on_fail()
+            raise OSError("capture rejected")
+        return np.zeros((rect["height"], rect["width"], 4), dtype=np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("scan_region", "expected"),
+    [
+        ((80, 70, 50, 40), {"left": 100, "top": 70, "width": 30, "height": 40}),
+        ((380, 70, 50, 40), {"left": 380, "top": 70, "width": 20, "height": 40}),
+        ((120, 30, 40, 50), {"left": 120, "top": 50, "width": 40, "height": 30}),
+        ((120, 230, 40, 50), {"left": 120, "top": 230, "width": 40, "height": 20}),
+    ],
+)
+def test_capture_scan_area_clips_partial_out_of_bounds_selection(monkeypatch, scan_region, expected):
+    virtual_monitor = {"left": 100, "top": 50, "width": 300, "height": 200}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    worker = make_worker_stub()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.scan_region = scan_region
+
+    image, offset_x, offset_y = OCRWorker.capture_scan_area(worker)
+
+    assert fake_capture.grabbed_rects == [expected]
+    assert image.shape[:2] == (expected["height"], expected["width"])
+    assert (offset_x, offset_y) == (expected["left"], expected["top"])
+
+
+def test_capture_scan_area_clips_selection_on_negative_virtual_origin(monkeypatch):
+    virtual_monitor = {"left": -1920, "top": -100, "width": 3000, "height": 1200}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    worker = make_worker_stub()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.scan_region = (-2000, -120, 100, 50)
+
+    image, offset_x, offset_y = OCRWorker.capture_scan_area(worker)
+
+    assert fake_capture.grabbed_rects == [
+        {"left": -1920, "top": -100, "width": 20, "height": 30}
+    ]
+    assert image.shape[:2] == (30, 20)
+    assert (offset_x, offset_y) == (-1920, -100)
+
+
+def test_capture_scan_area_rejects_selection_with_no_intersection(monkeypatch):
+    virtual_monitor = {"left": 100, "top": 50, "width": 300, "height": 200}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    worker = make_worker_stub()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.scan_region = (-100, 60, 50, 40)
+
+    with pytest.raises(ValueError, match="scan_region_outside_virtual_desktop"):
+        OCRWorker.capture_scan_area(worker)
+
+    assert fake_capture.grabbed_rects == []
+
+
+def test_capture_scan_area_does_not_fallback_to_desktop_when_region_grab_fails(monkeypatch):
+    virtual_monitor = {"left": 100, "top": 50, "width": 300, "height": 200}
+    region_rect = {"left": 120, "top": 70, "width": 30, "height": 40}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    fake_capture.fail_rects.append(region_rect)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    worker = make_worker_stub()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.scan_region = (120, 70, 30, 40)
+
+    with pytest.raises(OSError, match="capture rejected"):
+        OCRWorker.capture_scan_area(worker)
+
+    assert fake_capture.grabbed_rects == [region_rect]
+
+
+@pytest.mark.parametrize("failure", ["outside", "empty", "grab"])
+def test_region_scan_capture_failure_preserves_results_and_skips_processing(
+    monkeypatch, qtbot, failure
+):
+    virtual_monitor = {"left": 100, "top": 50, "width": 300, "height": 200}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    requested_rect = {"left": 120, "top": 70, "width": 30, "height": 40}
+    worker = OCRWorker()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.region_render_mode = workers_module.REGION_RENDER_BUBBLE
+    worker.ocr_backends = [object()]
+    worker.google_ocr_enabled = False
+    worker.last_results = [["old subtitle", 10, 20, 80, 24]]
+    worker.set_scan_generation(9)
+    worker.enqueue_scan_request(9)
+    worker.has_any_multimodal_ai = lambda: False
+    worker.run_ocr_with_best_threshold = Mock(
+        side_effect=AssertionError("OCR must not run after capture failure")
+    )
+    worker.build_ai_image_parts = Mock(
+        side_effect=AssertionError("image provider must not run after capture failure")
+    )
+    worker._get_translation_provider = Mock(
+        side_effect=AssertionError("provider must not run after capture failure")
+    )
+    worker.translate_items_with_ai_and_providers = Mock(
+        side_effect=AssertionError("translation must not run after capture failure")
+    )
+    if failure == "outside":
+        worker.scan_region = (-100, 60, 50, 40)
+    elif failure == "empty":
+        worker.scan_region = None
+    else:
+        worker.scan_region = (120, 70, 30, 40)
+        fake_capture.fail_rects.append(requested_rect)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+    finished = []
+    tokenized = []
+    worker.finished.connect(finished.append)
+    worker.scan_finished.connect(lambda generation, results: tokenized.append((generation, results)))
+
+    try:
+        worker.run_scan_once()
+
+        assert finished == [worker.last_results]
+        assert finished[0] == [["old subtitle", 10, 20, 80, 24]]
+        assert tokenized == [(9, finished[0])]
+        assert worker.run_ocr_with_best_threshold.call_count == 0
+        assert worker.build_ai_image_parts.call_count == 0
+        assert worker._get_translation_provider.call_count == 0
+        assert worker.translate_items_with_ai_and_providers.call_count == 0
+        assert worker.last_scan_trace.events[0].stage is ScanStage.CAPTURE
+        assert worker.last_scan_trace.events[0].outcome is ScanOutcome.FAILURE
+        assert worker.last_scan_trace.events[0].error_code is ScanErrorCode.CAPTURE_FAILED
+        if failure == "grab":
+            assert fake_capture.grabbed_rects == [requested_rect]
+        else:
+            assert fake_capture.grabbed_rects == []
+    finally:
+        worker.cleanup()
+
+
+def test_stale_generation_during_region_capture_does_not_emit_results(monkeypatch, qtbot):
+    virtual_monitor = {"left": 100, "top": 50, "width": 300, "height": 200}
+    region_rect = {"left": 120, "top": 70, "width": 30, "height": 40}
+    fake_capture = FakeMssCapture(virtual_monitor)
+    fake_capture.fail_rects.append(region_rect)
+    worker = OCRWorker()
+    worker.scan_mode = workers_module.SCAN_MODE_REGION
+    worker.region_render_mode = workers_module.REGION_RENDER_BUBBLE
+    worker.scan_region = (120, 70, 30, 40)
+    worker.ocr_backends = [object()]
+    worker.google_ocr_enabled = False
+    worker.last_results = [["old subtitle", 10, 20, 80, 24]]
+    worker.set_scan_generation(9)
+    worker.enqueue_scan_request(9)
+    worker.has_any_multimodal_ai = lambda: False
+    worker.run_ocr_with_best_threshold = Mock(
+        side_effect=AssertionError("OCR must not run after stale capture")
+    )
+    worker.build_ai_image_parts = Mock(
+        side_effect=AssertionError("image provider must not run after stale capture")
+    )
+    fake_capture.on_fail = lambda: worker.set_scan_generation(10)
+    monkeypatch.setattr(workers_module.mss, "mss", lambda: fake_capture)
+    monkeypatch.setattr(workers_module.time, "sleep", lambda _seconds: None)
+    finished = []
+    tokenized = []
+    worker.finished.connect(finished.append)
+    worker.scan_finished.connect(lambda generation, results: tokenized.append((generation, results)))
+
+    try:
+        worker.run_scan_once()
+
+        assert finished == []
+        assert tokenized == []
+        assert fake_capture.grabbed_rects == [region_rect]
+        assert worker.last_results == [["old subtitle", 10, 20, 80, 24]]
+        assert worker.run_ocr_with_best_threshold.call_count == 0
+        assert worker.build_ai_image_parts.call_count == 0
+        assert worker.last_scan_trace.events[-1].outcome is ScanOutcome.CANCELLED
+    finally:
+        worker.cleanup()
+
+
+@pytest.mark.parametrize("target", ["en", "ja"])
+def test_traditional_conversion_does_not_alter_other_target_languages(target):
+    worker = make_worker_stub()
+    worker.translation_target_lang = target
+    converter = Mock(return_value="unexpected conversion")
+    worker.cc = SimpleNamespace(convert=converter)
+
+    assert OCRWorker.convert_to_trad(worker, "日本語の台詞") == "日本語の台詞"
+    converter.assert_not_called()
+
+
+def test_traditional_conversion_is_applied_for_chinese_target():
+    worker = make_worker_stub()
+    worker.translation_target_lang = "zh-TW"
+    worker.cc = SimpleNamespace(convert=lambda _text: "繁體中文")
+
+    assert OCRWorker.convert_to_trad(worker, "简体中文") == "繁體中文"
+
+
+@pytest.mark.parametrize("target", ["zh-TW", "en", "ja"])
+def test_google_single_and_batch_convert_only_translation_and_preserve_result_metadata(target):
+    source = "こんにちは"
+    calls = []
+    cached_result = workers_module.TranslationResult(
+        text="简体输出",
+        provider="google",
+        model="fake-google",
+        raw_text="raw简体输出",
+        from_cache=True,
+        requested_provider="gemma",
+        fallback_reason="provider_error",
+    )
+
+    class FakeGoogleProvider:
+        name = "google"
+
+        def translate(self, text, **_kwargs):
+            calls.append(("single", text))
+            return cached_result
+
+        def translate_batch(self, texts, **_kwargs):
+            calls.append(("batch", list(texts)))
+            return [cached_result for _ in texts]
+
+    worker = make_worker_stub()
+    worker.translation_target_lang = target
+    worker.cc = SimpleNamespace(
+        convert=lambda text: text.replace("简体", "繁體")
+    )
+    worker._get_translation_provider = lambda _name: FakeGoogleProvider()
+    worker.log_translation_debug = lambda _message: None
+
+    result = OCRWorker._translate_text_google_result(worker, source)
+    batch = OCRWorker.translate_text_google_batch(worker, [source])
+    expected = "繁體输出" if target == "zh-TW" else "简体输出"
+
+    assert result.text == expected
+    assert result.provider == "google"
+    assert result.model == "fake-google"
+    assert result.raw_text == "raw简体输出"
+    assert result.from_cache is True
+    assert result.requested_provider == "gemma"
+    assert result.fallback_reason == "provider_error"
+    assert batch == [expected]
+    assert cached_result.text == "简体输出"
+    assert calls == [("single", source), ("batch", [source])]
+
+
+def test_google_legacy_single_and_batch_paths_convert_results_without_network(monkeypatch):
+    worker = make_worker_stub()
+    worker.translation_target_lang = "zh-TW"
+    worker.cc = SimpleNamespace(
+        convert=lambda text: text.replace("简体", "繁體")
+    )
+    worker._get_translation_provider = lambda _name: None
+    worker.translators = {}
+    worker.translation_cache = {}
+    calls = []
+    monkeypatch.setattr(
+        workers_module.translation_tools,
+        "translate_text_google",
+        lambda text, *_args, **_kwargs: calls.append(("single", text)) or "简体单笔",
+    )
+    monkeypatch.setattr(
+        workers_module.translation_tools,
+        "translate_text_google_batch",
+        lambda texts, *_args, **_kwargs: calls.append(("batch", list(texts))) or ["简体批次"],
+    )
+
+    single = OCRWorker._translate_text_google_result(worker, "こんにちは")
+    batch = OCRWorker.translate_text_google_batch(worker, ["こんにちは"])
+
+    assert single.text == "繁體单笔"
+    assert batch == ["繁體批次"]
+    assert calls == [("single", "こんにちは"), ("batch", ["こんにちは"])]
+
+
+def test_preferred_persistent_cache_hit_converts_copy_and_preserves_cached_value():
+    worker = make_worker_stub()
+    worker.translation_target_lang = "zh-TW"
+    worker.cc = SimpleNamespace(
+        convert=lambda text: text.replace("简体", "繁體")
+    )
+    worker.has_ai_text_provider = lambda: False
+    worker._google_translation_routing_allowed = lambda: True
+    worker._build_persistent_translation_cache_key = lambda *_args, **_kwargs: "key"
+    stored = workers_module.TranslationResult(
+        text="简体缓存",
+        provider="google",
+        model="cached-model",
+        raw_text="原始简体缓存",
+        from_cache=True,
+        requested_provider="google",
+        fallback_reason=None,
+    )
+    worker._get_persistent_translation_result = lambda *_args, **_kwargs: stored
+
+    result = OCRWorker._translate_text_preferred_result(worker, "こんにちは")
+
+    assert result.text == "繁體缓存"
+    assert result is not stored
+    assert result.provider == stored.provider
+    assert result.model == stored.model
+    assert result.raw_text == stored.raw_text
+    assert result.from_cache is True
+    assert result.requested_provider == stored.requested_provider
+    assert result.fallback_reason == stored.fallback_reason
+    assert stored.text == "简体缓存"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("zh-TW", ["繁體缓存"]) , ("en", ["简体缓存"])],
+)
+def test_batch_persistent_cache_hit_converts_copy_and_preserves_cached_value(target, expected):
+    worker = make_worker_stub()
+    worker.translation_target_lang = target
+    worker.cc = SimpleNamespace(
+        convert=lambda text: text.replace("简体", "繁體")
+    )
+    worker.has_ai_text_provider = lambda: False
+    worker._google_translation_routing_allowed = lambda: True
+    worker._is_usable_text_fallback = lambda _source, _translated: True
+    worker._build_persistent_translation_cache_key = lambda *_args, **_kwargs: "batch-key"
+    worker.split_translated_lines = lambda _text, _count: ["简体缓存"]
+    stored = workers_module.TranslationResult(
+        text="简体缓存",
+        provider="google",
+        from_cache=True,
+    )
+    worker._get_persistent_translation_result = lambda *_args, **_kwargs: stored
+
+    result = OCRWorker.translate_text_batch_with_provider(worker, ["こんにちは"])
+
+    assert result == (expected, "google")
+    assert stored.text == "简体缓存"
+
+
+@pytest.mark.parametrize("target", ["zh-TW", "en", "ja"])
+def test_openai_region_translation_converts_accepted_translation_only(target):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    source = "こんにちは"
+    conversion_calls = []
+    provider_text = {
+        "zh-TW": "简体输出",
+        "en": "simple output",
+        "ja": "簡体出力",
+    }[target]
+
+    class FakeOpenAIProvider:
+        def interpret_regions(self, _parts, hints, **_kwargs):
+            return [
+                SimpleNamespace(
+                    id=hint["id"],
+                    source_text=(source if hint["id"] == 0 else "おはよう"),
+                    translation=(provider_text if hint["id"] == 0 else "!!!"),
+                )
+                for hint in hints
+            ]
+
+    worker = make_worker_stub()
+    worker.translation_target_lang = target
+    worker.cc = SimpleNamespace(
+        convert=lambda text: conversion_calls.append(text) or text.replace("简体", "繁體")
+    )
+    worker._safe_openai_fallback_indexes = lambda *_args: {0, 1}
+    worker._build_openai_local_crop_evidence = lambda *_args: None
+    worker._abort_stale_scan = lambda *_args: False
+    worker._active_scan_is_current = lambda: True
+    if target != "zh-TW":
+        worker._is_usable_text_fallback = lambda *_args: True
+    image = np.zeros((40, 40, 3), dtype=np.uint8)
+
+    result = OCRWorker._interpret_fullscreen_openai_regions(
+        worker,
+        FakeOpenAIProvider(),
+        image,
+        [{"inline_data": {"data": "fake"}}],
+        [
+            {"text": source, "x": 0, "y": 0, "w": 20, "h": 20},
+            {"text": "おはよう", "x": 20, "y": 0, "w": 20, "h": 20},
+        ],
+        0,
+        0,
+    )
+
+    assert result is not None
+    assert result[0] == [source, "おはよう"]
+    assert result[1] == ["繁體输出" if target == "zh-TW" else provider_text, None]
+    assert result[2] == [1]
+    assert conversion_calls == ([provider_text] if target == "zh-TW" else [])
+
+
+def test_openai_text_fallback_converts_accepted_results_and_keeps_guards():
+    source_texts = ["こんにちは", "おはよう"]
+    conversion_calls = []
+
+    class FakeOpenAIProvider:
+        def translate_batch(self, texts, **_kwargs):
+            assert list(texts) == source_texts
+            return [
+                workers_module.TranslationResult(text="简体输出", provider="openai"),
+                workers_module.TranslationResult(text="!!!", provider="openai"),
+            ]
+
+    worker = make_worker_stub()
+    worker.translation_target_lang = "zh-TW"
+    worker.cc = SimpleNamespace(
+        convert=lambda text: conversion_calls.append(text) or text.replace("简体", "繁體")
+    )
+    worker._active_scan_is_current = lambda: True
+    worker._is_trustworthy_openai_ocr_hint = lambda _text: True
+
+    translated, rate_limited, request_succeeded = OCRWorker._translate_openai_region_fallback_batch(
+        worker,
+        FakeOpenAIProvider(),
+        source_texts,
+    )
+
+    assert translated == ["繁體输出", None]
+    assert conversion_calls == ["简体输出"]
+    assert rate_limited is False
+    assert request_succeeded is True
+    assert source_texts == ["こんにちは", "おはよう"]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("zh-TW", "繁體输出"), ("en", "简体输出")],
+)
+def test_openai_single_bubble_stream_converts_final_value_only(target, expected):
+    emitted = []
+
+    class FakeOpenAIProvider:
+        last_stream_result = SimpleNamespace(provider="openai")
+
+        def translate_stream(self, _source):
+            yield "简体"
+            yield "输出"
+
+    worker = make_worker_stub()
+    worker.translation_target_lang = target
+    worker.cc = SimpleNamespace(
+        convert=lambda text: text.replace("简体", "繁體")
+    )
+    worker.has_any_multimodal_ai = lambda: False
+    worker.has_ai_text_provider = lambda: True
+    worker.get_current_ai_provider = lambda: "openai"
+    worker._get_translation_provider = lambda _provider: FakeOpenAIProvider()
+    worker._abort_stale_scan = lambda _stage: False
+    worker._emit_scan_translation_stream_update = lambda *args: emitted.append(args[1])
+
+    translated, providers = OCRWorker.translate_items_with_ai_and_providers(
+        worker,
+        ["こんにちは"],
+        [],
+        [{"x": 1, "y": 2, "w": 3, "h": 4}],
+    )
+
+    assert translated == [expected]
+    assert providers == ["openai"]
+    assert emitted == ["简体", "简体输出"]
+
+
+def test_han_only_persistent_cache_key_invalidates_old_japanese_assumption(monkeypatch):
+    worker = make_worker_stub()
+    worker.translation_target_lang = "en"
+    monkeypatch.setattr(workers_module.translation_tools, "detect_source_language", lambda _text: "ja")
+    old_key = OCRWorker._build_persistent_translation_cache_key(worker, "東京駅", "google")
+    monkeypatch.setattr(workers_module.translation_tools, "detect_source_language", lambda _text: "auto")
+    new_key = OCRWorker._build_persistent_translation_cache_key(worker, "東京駅", "google")
+
+    assert old_key != new_key
+
+
+def test_windows_ocr_language_change_updates_backend_and_invalidates_frame_cache():
+    worker = make_worker_stub()
+    worker.windows_ocr_language = "ja-JP"
+    worker.translation_target_lang = "en"
+    changes = []
+    worker.ocr_backends = [SimpleNamespace(name="windows", set_preferred_language=changes.append)]
+    worker.exact_image_cache = ExactImageCache()
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    worker.exact_image_cache.put(image, "old", ["old"], "google", "old")
+
+    OCRWorker.set_windows_ocr_language(worker, "zh-Hant-TW")
+    OCRWorker.set_windows_ocr_language(worker, "zh-Hant-TW")
+
+    assert changes == ["zh-Hant-TW"]
+    assert worker.windows_ocr_language == "zh-Hant-TW"
+    assert worker.translation_target_lang == "en"
+    assert worker.exact_image_cache.get(image, "old") is None
+
+
+def test_reloaded_windows_ocr_backend_keeps_the_selected_language(monkeypatch):
+    worker = make_worker_stub()
+    worker.windows_ocr_language = "zh-Hant-TW"
+    worker.ocr_backend_chain = []
+    worker.ocr_backends = []
+    changes = []
+    backend = SimpleNamespace(name="windows", set_preferred_language=changes.append)
+    monkeypatch.setattr(workers_module, "discover_backends", lambda _chain: [backend])
+
+    OCRWorker.reload_ocr_backends(worker, ["windows"], log=False)
+
+    assert worker.ocr_backends == [backend]
+    assert changes == ["zh-Hant-TW"]
+
+
+def test_exact_frame_cache_context_distinguishes_windows_ocr_languages():
+    worker = make_worker_stub()
+    worker.windows_ocr_language = "ja-JP"
+    old_context = OCRWorker._exact_image_cache_context(worker, 0, 0)
+    worker.windows_ocr_language = "zh-Hant-TW"
+
+    assert OCRWorker._exact_image_cache_context(worker, 0, 0) != old_context
+
+
+def test_exact_frame_cache_context_distinguishes_manga_mode():
+    worker = make_worker_stub()
+    image = np.zeros((8, 12, 3), dtype=np.uint8)
+    worker.manga_mode_enabled = True
+    enabled_context = OCRWorker._exact_image_cache_context(worker, 0, 0)
+    worker.exact_image_cache = ExactImageCache()
+    worker.exact_image_cache.put(image, enabled_context, ["manga"], "google", "state")
+
+    worker.set_manga_mode_enabled(False)
+
+    assert worker.manga_mode_enabled is False
+    disabled_context = OCRWorker._exact_image_cache_context(worker, 0, 0)
+    assert disabled_context != enabled_context
+    assert worker.exact_image_cache.get(image, disabled_context) is None
+
+
+def test_windows_ocr_language_status_reports_actual_engine_language():
+    worker = OCRWorker()
+    received = []
+    try:
+        worker.windows_ocr_language = "zh-Hant-TW"
+        worker.ocr_backends = [SimpleNamespace(name="windows", effective_language="ja")]
+        worker.windows_ocr_language_status.connect(lambda selected, effective: received.append((selected, effective)))
+
+        worker._report_windows_ocr_language()
+
+        assert received == [("zh-Hant-TW", "ja")]
+    finally:
+        worker.cleanup()
+
+
+def test_windows_ocr_language_status_is_unverified_without_windows_backend():
+    worker = OCRWorker()
+    received = []
+    try:
+        worker.windows_ocr_language = "zh-Hant-TW"
+        worker.ocr_backends = [SimpleNamespace(name="tesseract")]
+        worker.windows_ocr_language_status.connect(lambda selected, effective: received.append((selected, effective)))
+
+        worker._report_windows_ocr_language()
+
+        assert received == [("zh-Hant-TW", "")]
+    finally:
+        worker.cleanup()
 
 
 @pytest.mark.parametrize(
@@ -1345,6 +1934,101 @@ def _make_segment_repair_worker(target_lang="zh-TW"):
     return worker
 
 
+@pytest.mark.parametrize(
+    ("provider_chain", "rate_limited", "busy", "expected"),
+    [
+        (("gemma", "google"), False, False, "早安"),
+        (("gemma",), False, False, ""),
+        (("gemma", "google"), True, False, ""),
+        (("gemma", "google"), False, True, ""),
+    ],
+)
+def test_gemma_screenshot_google_fallback_obeys_route_and_scan_state(
+    provider_chain, rate_limited, busy, expected
+):
+    worker = OCRWorker.__new__(OCRWorker)
+    worker.provider_chain = provider_chain
+    worker._google_rate_limited_scan = rate_limited
+    worker._google_translation_busy_scan = busy
+    worker.translate_text_google = Mock(return_value="早安")
+
+    result = OCRWorker._translate_gemma_screenshot_google_fallback(worker, "Good morning")
+
+    assert result == expected
+    if expected:
+        worker.translate_text_google.assert_called_once_with("Good morning")
+    else:
+        worker.translate_text_google.assert_not_called()
+
+
+def test_gemma_screenshot_google_fallback_preserves_scan_cancellation():
+    worker = OCRWorker.__new__(OCRWorker)
+    worker.provider_chain = ("gemma", "google")
+    worker._google_rate_limited_scan = False
+    worker._google_translation_busy_scan = False
+    worker.translate_text_google = Mock(side_effect=workers_module.LocalRequestCancelled("cancelled"))
+
+    with pytest.raises(workers_module.LocalRequestCancelled):
+        OCRWorker._translate_gemma_screenshot_google_fallback(worker, "Good morning")
+
+
+@pytest.mark.parametrize("failure", ["rate_limit", "busy"])
+def test_gemma_screenshot_google_fallback_records_failure_and_blocks_redispatch(failure):
+    from deep_translator.exceptions import TooManyRequests
+
+    worker = OCRWorker.__new__(OCRWorker)
+    worker.provider_chain = ("gemma", "google")
+    worker._google_rate_limited_scan = False
+    worker._google_translation_busy_scan = False
+    if failure == "rate_limit":
+        worker.translate_text_google = Mock(side_effect=TooManyRequests())
+        expected_flag = "_google_rate_limited_scan"
+    else:
+        worker.translate_text_google = Mock(
+            side_effect=workers_module.GoogleTranslationQueueBusyError("busy")
+        )
+        expected_flag = "_google_translation_busy_scan"
+
+    assert OCRWorker._translate_gemma_screenshot_google_fallback(
+        worker, "Good morning"
+    ) == ""
+    assert getattr(worker, expected_flag) is True
+    assert OCRWorker._translate_gemma_screenshot_google_fallback(
+        worker, "Good morning"
+    ) == ""
+    worker.translate_text_google.assert_called_once_with("Good morning")
+
+
+def test_gemma_screenshot_provider_receives_worker_gated_google_fallback():
+    worker = _make_segment_repair_worker()
+    worker.scan_mode = "region"
+    worker.region_render_mode = "screenshot"
+    worker.provider_chain = ("gemma", "google")
+    worker._google_rate_limited_scan = False
+    worker._google_translation_busy_scan = False
+    worker.resolve_multimodal_provider_name = lambda: "gemma"
+    worker.get_current_ai_provider = lambda: "gemma"
+    worker.sync_gemma_call_timestamps_from_provider = lambda _provider: None
+    worker._update_active_gemma_model_from_provider_result = lambda *_args: None
+    worker.convert_to_trad = lambda text: text
+    worker.translate_text_google = Mock(return_value="早安")
+    provider = workers_module.GemmaTranslationProvider(google_api_key="test-key")
+    provider.translate_screenshot = Mock(
+        return_value=workers_module.TranslationResult(text="你好", provider="gemma")
+    )
+    worker._get_translation_provider = lambda _name: provider
+
+    translated = OCRWorker.translate_screenshot_gemma(
+        worker, [{"image": "offline"}], ""
+    )
+
+    google_fallback = provider.translate_screenshot.call_args.kwargs["google_fallback"]
+    assert translated == "你好"
+    assert provider.translate_screenshot.call_args.kwargs["google_fallback_allowed"] is True
+    assert google_fallback("Good morning") == "早安"
+    worker.translate_text_google.assert_called_once_with("Good morning")
+
+
 def test_multimodal_segment_repair_only_retries_source_echo():
     worker = _make_segment_repair_worker()
     calls = []
@@ -1414,6 +2098,87 @@ def test_translate_items_with_ai_and_providers_fails_open_to_text_route():
 
     assert translated == ["葡萄酒俱樂部"]
     assert providers == ["google"]
+
+
+def test_google_rate_limit_disables_google_fallback_but_keeps_later_ai_batches():
+    from deep_translator.exceptions import TooManyRequests
+    from urllib import error
+
+    worker = make_worker_stub()
+    worker.translation_target_lang = "en"
+    worker.provider_chain = ("openai", "google")
+    worker.has_ai_text_provider = lambda: True
+    worker.get_current_ai_provider = lambda: "openai"
+    worker._build_persistent_translation_cache_key = lambda *args, **kwargs: "key"
+    worker._get_persistent_translation_result = lambda *_args, **_kwargs: None
+    worker._remember_persistent_translation_result = lambda *_args, **_kwargs: None
+    worker._google_translation_fallback_allowed = lambda: (
+        worker._google_translation_routing_allowed()
+        and not getattr(worker, "_google_rate_limited_scan", False)
+    )
+    worker._google_translation_routing_allowed = lambda: True
+    worker._is_usable_text_fallback = lambda _source, translated: bool(translated)
+    ai_calls = []
+
+    def translate_ai(text):
+        ai_calls.append(text)
+        if text != "second":
+            raise error.URLError("temporary AI provider failure")
+        return "AI translation for second", "openai"
+
+    worker.translate_text_gemma_with_provider = translate_ai
+    google_calls = []
+
+    def translate_google_batch(texts):
+        google_calls.append(list(texts))
+        raise TooManyRequests()
+
+    worker.translate_text_google_batch = translate_google_batch
+
+    translated, providers = OCRWorker.translate_items_in_batches_with_providers(
+        worker,
+        ["first", "second", "third"],
+        batch_size=1,
+    )
+
+    assert translated == [None, "AI translation for second", None]
+    assert providers == [None, "openai", None]
+    assert ai_calls == ["first", "second", "third"]
+    assert google_calls == [["first"]]
+    assert worker._last_batch_google_rate_limited is True
+    assert worker._google_rate_limited_scan is True
+
+
+def test_rate_limited_scan_allows_single_item_ai_primary_without_google_fallback():
+    worker = make_worker_stub()
+    worker.translation_target_lang = "en"
+    worker.provider_chain = ("openai", "google")
+    worker.has_ai_text_provider = lambda: True
+    worker.get_current_ai_provider = lambda: "openai"
+    worker._google_rate_limited_scan = True
+    worker._build_persistent_translation_cache_key = lambda *args, **kwargs: "key"
+    worker._get_persistent_translation_result = lambda *_args, **_kwargs: None
+    worker._remember_persistent_translation_result = lambda *_args, **_kwargs: None
+    worker._google_translation_fallback_allowed = lambda: (
+        worker._google_translation_routing_allowed()
+        and not getattr(worker, "_google_rate_limited_scan", False)
+    )
+    worker._google_translation_routing_allowed = lambda: True
+    worker._is_usable_text_fallback = lambda _source, translated: bool(translated)
+    worker._translate_text_gemma_result = lambda text: workers_module.TranslationResult(
+        text=f"AI translation for {text}", provider="openai"
+    )
+    google_calls = []
+    worker._translate_text_google_result = lambda text: (
+        google_calls.append(text)
+        or workers_module.TranslationResult(text="Google translation", provider="google")
+    )
+
+    result = OCRWorker._translate_text_preferred_result(worker, "single item")
+
+    assert result.text == "AI translation for single item"
+    assert result.provider == "openai"
+    assert google_calls == []
 
 
 def test_translate_items_with_ai_and_providers_fails_open_when_parser_raises():
@@ -2308,10 +3073,207 @@ def test_run_ocr_applies_only_bounded_hybrid_preprocess_candidates():
     assert observed_shapes == [(20, 40, 3), (20, 40, 3)]
 
 
+def _run_preprocess_tie_with_controlled_completion(
+    monkeypatch,
+    completion_order,
+    *,
+    preprocess_order=("adaptive_invert", "clahe_otsu_invert"),
+    orientation_order=(0,),
+    output_by_orientation_preprocess=None,
+    empty_score=5,
+):
+    from concurrent.futures import Future
+
+    preprocess_order = tuple(preprocess_order)
+    orientation_order = tuple(orientation_order)
+    marker_by_orientation = {
+        orientation: index for index, orientation in enumerate(orientation_order)
+    }
+    orientation_by_marker = {
+        index: orientation for orientation, index in marker_by_orientation.items()
+    }
+    value_by_orientation_preprocess = {
+        (orientation, preprocess): marker_by_orientation[orientation] * 10 + index + 1
+        for orientation in orientation_order
+        for index, preprocess in enumerate(preprocess_order)
+    }
+    if output_by_orientation_preprocess is None:
+        output_by_orientation_preprocess = {
+            (0, preprocess_order[0]): "第一前處理",
+            (0, preprocess_order[-1]): "第二前處理",
+        }
+    item_by_value = {
+        value: (
+            None
+            if output_by_orientation_preprocess.get((orientation, preprocess)) is None
+            else {
+                "text": output_by_orientation_preprocess[(orientation, preprocess)],
+                "x": 0,
+                "y": 0,
+                "w": 10,
+                "h": 10,
+            }
+        )
+        for (orientation, preprocess), value in value_by_orientation_preprocess.items()
+    }
+
+    class CompletionOrderedSet(set):
+        def __init__(self, values, order):
+            super().__init__(values)
+            self._order = tuple(order)
+
+        def __iter__(self):
+            return iter(self._order)
+
+    class ControlledExecutor:
+        def __init__(self, max_workers):
+            self.gates = {}
+            self.futures = {}
+            self.threads = []
+
+        def submit(self, callback, task):
+            key = (task[2]["orientation"], task[3])
+            future = Future()
+            gate = threading.Event()
+            self.gates[key] = gate
+            self.futures[key] = future
+
+            def run():
+                gate.wait()
+                future.set_running_or_notify_cancel()
+                try:
+                    future.set_result(callback(task))
+                except BaseException as exc:
+                    future.set_exception(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            self.threads.append(thread)
+            return future
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            for thread in self.threads:
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+
+    executor_holder = {}
+
+    def create_executor(max_workers):
+        executor = ControlledExecutor(max_workers)
+        executor_holder["executor"] = executor
+        return executor
+
+    def controlled_wait(futures):
+        executor = executor_holder["executor"]
+        ordered_futures = []
+        for key in completion_order:
+            executor.gates[key].set()
+            ordered_futures.append(executor.futures[key])
+            executor.futures[key].result(timeout=2)
+        return CompletionOrderedSet(futures, ordered_futures), set()
+
+    monkeypatch.setattr(workers_module, "ThreadPoolExecutor", create_executor)
+    monkeypatch.setattr(workers_module, "wait", controlled_wait)
+    monkeypatch.setattr(
+        workers_module,
+        "apply_ocr_preprocess",
+        lambda gray, *, threshold, preprocess: np.full(
+            (2, 2, 3),
+            value_by_orientation_preprocess[(
+                orientation_by_marker[int(gray[0, 0])], preprocess
+            )],
+            dtype=np.uint8,
+        ),
+    )
+
+    worker = OCRWorker.__new__(OCRWorker)
+    worker.binary_threshold = 100
+    worker.auto_threshold_enabled = False
+    worker.google_api_key = ""
+    worker.scan_mode = "region"
+    worker.last_auto_threshold_refresh_ms = 0.0
+    worker.exact_image_cache = ExactImageCache()
+    worker.threshold_suggested = SimpleNamespace(emit=lambda _value: None)
+    worker.rotate_crop_for_ocr = lambda crop, orientation: np.full_like(
+        crop, marker_by_orientation[orientation]
+    )
+    worker.get_ocr_scale_factor = lambda *_args: 1.0
+    worker._recognize_with_backends = lambda image: (
+        [] if item_by_value[int(image[0, 0, 0])] is None
+        else [item_by_value[int(image[0, 0, 0])]]
+    )
+    worker.extract_raw_items = lambda result, *_args: result
+    worker.remap_items_from_orientation = lambda items, *_args: items
+    worker.score_ocr_items = lambda items: (
+        empty_score if not items else 5,
+        list(items),
+    )
+
+    _, items = OCRWorker.run_ocr_with_best_threshold(
+        worker,
+        np.full((20, 40, 3), 128, dtype=np.uint8),
+        0,
+        0,
+        candidate_thresholds=[100],
+        orientation_candidates=orientation_order,
+        preprocess_candidates=preprocess_order,
+    )
+    return [item["text"] for item in items]
+
+
+def test_preprocess_tie_selection_is_independent_of_controlled_completion_order(monkeypatch):
+    first = "adaptive_invert"
+    second = "clahe_otsu_invert"
+    observed = [
+        _run_preprocess_tie_with_controlled_completion(
+            monkeypatch, [(0, first), (0, second)]
+        ),
+        _run_preprocess_tie_with_controlled_completion(
+            monkeypatch, [(0, second), (0, first)]
+        ),
+    ]
+
+    assert observed == [["第一前處理"], ["第一前處理"]]
+
+
+def test_preprocess_tie_keeps_nonempty_result_over_higher_scored_empty(monkeypatch):
+    first, second = "adaptive_invert", "clahe_otsu_invert"
+    observed = _run_preprocess_tie_with_controlled_completion(
+        monkeypatch,
+        [(0, first), (0, second)],
+        output_by_orientation_preprocess={(0, first): None, (0, second): "可用文字"},
+        empty_score=999,
+    )
+
+    assert observed == ["可用文字"]
+
+
+def test_preprocess_tie_preserves_requested_orientation_priority(monkeypatch):
+    first, second = "adaptive_invert", "clahe_otsu_invert"
+    completion_order = [(0, second), (0, first), (90, second), (90, first)]
+    observed = _run_preprocess_tie_with_controlled_completion(
+        monkeypatch,
+        completion_order,
+        orientation_order=(90, 0),
+        output_by_orientation_preprocess={
+            (90, first): "方向90第一前處理",
+            (90, second): "方向90第二前處理",
+            (0, first): "方向0第一前處理",
+            (0, second): "方向0第二前處理",
+        },
+    )
+
+    assert observed == ["方向90第一前處理"]
+
+
 def _make_background_threshold_worker(search_callback):
     worker = OCRWorker.__new__(OCRWorker)
     worker.auto_threshold_enabled = True
     worker.binary_threshold = 100
+    worker.ocr_backend_chain = ["windows"]
+    worker.ocr_backends = []
+    worker._ocr_backend_reload_generation = 0
+    worker._ocr_backend_reload_in_progress = False
     worker.last_auto_threshold_refresh_ms = 0.0
     worker._bg_threshold_running = True
     worker.emitted_thresholds = []
@@ -2345,6 +3307,211 @@ def test_background_threshold_refresh_commits_fresh_result():
     assert worker.emitted_thresholds == [150]
     assert worker.last_auto_threshold_refresh_ms > 0
     assert worker._bg_threshold_running is False
+    assert worker._ocr_backend_reload_generation == 0
+    assert worker._ocr_backend_reload_in_progress is False
+
+
+def test_background_threshold_result_is_discarded_after_backend_chain_changes(
+    monkeypatch,
+):
+    search_started = threading.Event()
+    release_search = threading.Event()
+
+    def search(*_args, **_kwargs):
+        search_started.set()
+        assert release_search.wait(timeout=3)
+        return 160, [{"text": "old backend result"}]
+
+    worker = _make_background_threshold_worker(search)
+    image = worker.last_scanned_img.copy()
+    monkeypatch.setattr(
+        workers_module,
+        "discover_backends",
+        lambda _chain: [SimpleNamespace(name="windows")],
+    )
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                OCRWorker._run_background_threshold,
+                worker,
+                image,
+                0,
+                0,
+                "region",
+            )
+            assert search_started.wait(timeout=2)
+            OCRWorker.reload_ocr_backends(
+                worker, ["windows", "tesseract"], log=False
+            )
+            release_search.set()
+            future.result(timeout=3)
+    finally:
+        release_search.set()
+
+    assert worker.ocr_backend_chain == ["windows", "tesseract"]
+    assert worker.binary_threshold == 100
+    assert worker.emitted_thresholds == []
+    assert worker.last_auto_threshold_refresh_ms == 0.0
+    assert worker._bg_threshold_running is False
+
+
+def test_background_threshold_result_is_discarded_if_search_finishes_during_reload(
+    monkeypatch,
+):
+    discovery_started = threading.Event()
+    release_discovery = threading.Event()
+
+    def blocked_discovery(_chain):
+        discovery_started.set()
+        assert release_discovery.wait(timeout=3)
+        return [SimpleNamespace(name="windows")]
+
+    monkeypatch.setattr(workers_module, "discover_backends", blocked_discovery)
+    worker = _make_background_threshold_worker(
+        lambda *_args, **_kwargs: (170, [{"text": "mixed backend result"}])
+    )
+    image = worker.last_scanned_img.copy()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            reload_future = executor.submit(
+                OCRWorker.reload_ocr_backends,
+                worker,
+                ["windows", "tesseract"],
+            )
+            assert discovery_started.wait(timeout=2)
+            assert worker.ocr_backend_chain == ["windows"]
+            assert worker.ocr_backends == []
+            assert worker._ocr_backend_reload_generation == 1
+            assert worker._ocr_backend_reload_in_progress is True
+
+            OCRWorker._run_background_threshold(
+                worker, image, 0, 0, "region"
+            )
+
+            assert worker.binary_threshold == 100
+            assert worker.emitted_thresholds == []
+            assert worker.last_auto_threshold_refresh_ms == 0.0
+            assert worker._bg_threshold_running is False
+            release_discovery.set()
+            reload_future.result(timeout=3)
+    finally:
+        release_discovery.set()
+
+    assert worker.ocr_backend_chain == ["windows", "tesseract"]
+    assert worker._ocr_backend_reload_in_progress is False
+
+
+def test_reload_of_same_available_backend_chain_is_a_noop(monkeypatch):
+    backend = SimpleNamespace(name="windows")
+    worker = _make_background_threshold_worker(lambda *_args, **_kwargs: (100, []))
+    worker.ocr_backends = [backend]
+    worker.last_auto_threshold_refresh_ms = 1234.0
+
+    def fail_if_discovered(_chain):
+        pytest.fail("an unchanged available backend chain must not reload")
+
+    monkeypatch.setattr(workers_module, "discover_backends", fail_if_discovered)
+    OCRWorker.reload_ocr_backends(worker, ["windows"], log=False)
+
+    assert worker.ocr_backend_chain == ["windows"]
+    assert worker.ocr_backends == [backend]
+    assert worker._ocr_backend_reload_generation == 0
+    assert worker._ocr_backend_reload_in_progress is False
+    assert worker.last_auto_threshold_refresh_ms == 1234.0
+
+
+def test_partial_same_chain_retries_discovery_then_full_chain_is_noop(monkeypatch):
+    windows_backend = SimpleNamespace(name="windows")
+    tesseract_backend = SimpleNamespace(name="tesseract")
+    worker = _make_background_threshold_worker(lambda *_args, **_kwargs: (100, []))
+    worker.ocr_backend_chain = ["windows", "tesseract"]
+    worker.ocr_backends = [windows_backend]
+    worker.last_auto_threshold_refresh_ms = 2345.0
+    discoveries = []
+
+    def discover(chain):
+        discoveries.append(list(chain))
+        return [windows_backend, tesseract_backend]
+
+    monkeypatch.setattr(workers_module, "discover_backends", discover)
+    outcome = OCRWorker.reload_ocr_backends(
+        worker, ["windows", "tesseract"], log=False
+    )
+
+    assert outcome == "loaded"
+    assert discoveries == [["windows", "tesseract"]]
+    assert worker.ocr_backends == [windows_backend, tesseract_backend]
+    assert worker._ocr_backend_reload_generation == 1
+    assert worker.last_auto_threshold_refresh_ms == 0.0
+
+    worker.last_auto_threshold_refresh_ms = 3456.0
+    outcome = OCRWorker.reload_ocr_backends(
+        worker, ["windows", "tesseract"], log=False
+    )
+    assert outcome == "loaded"
+    assert discoveries == [["windows", "tesseract"]]
+    assert worker._ocr_backend_reload_generation == 1
+    assert worker.last_auto_threshold_refresh_ms == 3456.0
+
+
+def test_successful_backend_change_resets_threshold_refresh_and_rearms_job(
+    monkeypatch,
+):
+    worker = _make_background_threshold_worker(lambda *_args, **_kwargs: (100, []))
+    worker.ocr_backends = [SimpleNamespace(name="windows")]
+    worker.last_auto_threshold_refresh_ms = time.monotonic() * 1000.0
+    worker.auto_threshold_refresh_interval_ms = 60_000
+    jobs = []
+    worker._bg_threshold_running = False
+    worker._bg_threshold_executor = SimpleNamespace(
+        submit=lambda callback, *args: jobs.append((callback, args))
+    )
+    monkeypatch.setattr(
+        workers_module,
+        "discover_backends",
+        lambda _chain: [
+            SimpleNamespace(name="windows"),
+            SimpleNamespace(name="tesseract"),
+        ],
+    )
+
+    outcome = OCRWorker.reload_ocr_backends(
+        worker, ["windows", "tesseract"], log=False
+    )
+
+    assert outcome == "loaded"
+    assert worker.last_auto_threshold_refresh_ms == 0.0
+    OCRWorker.trigger_background_threshold_refresh(
+        worker, worker.last_scanned_img, 0, 0, "region"
+    )
+    assert len(jobs) == 1
+    assert jobs[0][1][-1] == worker._ocr_backend_reload_generation
+
+
+def test_backend_discovery_failure_preserves_published_chain_and_backends(
+    monkeypatch,
+):
+    backend = SimpleNamespace(name="windows")
+    worker = _make_background_threshold_worker(lambda *_args, **_kwargs: (100, []))
+    worker.ocr_backends = [backend]
+    worker.last_auto_threshold_refresh_ms = 4321.0
+
+    def fail_discovery(_chain):
+        raise RuntimeError("simulated backend discovery failure")
+
+    monkeypatch.setattr(workers_module, "discover_backends", fail_discovery)
+    result = OCRWorker.reload_ocr_backends(
+        worker, ["windows", "tesseract"], log=False
+    )
+
+    assert result == "failed"
+    assert worker.ocr_backend_chain == ["windows"]
+    assert worker.ocr_backends == [backend]
+    assert worker._ocr_backend_reload_generation == 1
+    assert worker._ocr_backend_reload_in_progress is False
+    assert worker.last_auto_threshold_refresh_ms == 4321.0
 
 
 def test_background_threshold_refresh_discards_result_after_auto_mode_is_disabled():
@@ -2482,6 +3649,26 @@ def test_background_threshold_refresh_discards_result_after_scan_mode_changes():
     assert worker.last_auto_threshold_refresh_ms == 0.0
     assert worker._bg_threshold_running is False
 
+
+def test_background_threshold_refresh_discards_old_ocr_language_result():
+    def search(*_args, **_kwargs):
+        worker.windows_ocr_language = "zh-Hant-TW"
+        return 240, [{"text": "old language"}]
+
+    worker = _make_background_threshold_worker(search)
+    worker.windows_ocr_language = "ja-JP"
+    worker.scan_mode = "region"
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    worker.last_scanned_img = image.copy()
+    worker.last_scanned_offset = (0, 0)
+
+    OCRWorker._run_background_threshold(worker, image, 0, 0, "region")
+
+    assert worker.binary_threshold == 100
+    assert worker.emitted_thresholds == []
+    assert worker.last_auto_threshold_refresh_ms == 0.0
+    assert worker._bg_threshold_running is False
+
 def test_extract_and_remap_ocr_items_preserve_normalized_confidence():
     line = SimpleNamespace(
         text="候補文字",
@@ -2517,6 +3704,46 @@ def test_extract_and_remap_ocr_items_preserve_normalized_confidence():
         "confidence": 0.25,
     }]
     assert remapped[0]["confidence"] == 0.25
+
+
+@pytest.mark.parametrize(
+    "orientation, expected",
+    [
+        (0, (-120, -229, 1, 1)),
+        (90, (-119, -221, 1, 1)),
+        (270, (-102, -230, 1, 1)),
+    ],
+)
+def test_scaled_small_ocr_box_remains_visible_after_rotation_and_negative_offset(
+    orientation, expected
+):
+    line = SimpleNamespace(
+        text="あ", words=[],
+        bounding_rect=SimpleNamespace(x=1, y=4, width=1, height=2),
+    )
+    worker = OCRWorker.__new__(OCRWorker)
+
+    items = worker.extract_raw_items(SimpleNamespace(lines=[line]), 3.0, -120, -230)
+    remapped = worker.remap_items_from_orientation(
+        items, orientation, 20, 10, -120, -230
+    )
+
+    assert len(remapped) == 1
+    assert tuple(remapped[0][name] for name in ("x", "y", "w", "h")) == expected
+
+
+def test_scaled_ocr_box_includes_both_fractional_edges():
+    line = SimpleNamespace(
+        text="文字", words=[],
+        bounding_rect=SimpleNamespace(x=2, y=4, width=4, height=3),
+    )
+    worker = OCRWorker.__new__(OCRWorker)
+
+    items = worker.extract_raw_items(SimpleNamespace(lines=[line]), 3.0, 0, 0)
+
+    assert [(item["x"], item["y"], item["w"], item["h"]) for item in items] == [
+        (0, 1, 2, 2)
+    ]
 
 
 def test_threshold_search_prefers_equal_length_higher_confidence_text():

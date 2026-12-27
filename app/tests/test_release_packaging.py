@@ -1,10 +1,14 @@
+import ast
+import builtins
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +28,169 @@ RUNTIME_FILES = (
     "cublasLt64_12.dll",
     "cudart64_12.dll",
 )
+
+
+def _load_packaged_import_smoke():
+    root = Path(__file__).resolve().parents[1]
+    source_path = root / "CloudHime.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    wanted_assignments = {"PACKAGED_IMPORT_SMOKE_ENV", "PACKAGED_IMPORT_SMOKE_MODULES"}
+    nodes = [
+        node for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id in wanted_assignments for target in node.targets)
+        ) or (isinstance(node, ast.FunctionDef) and node.name == "run_packaged_import_smoke")
+    ]
+    namespace = {"os": os}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source_path), "exec"), namespace)
+    return namespace["run_packaged_import_smoke"], namespace["PACKAGED_IMPORT_SMOKE_MODULES"]
+
+
+def test_packaged_import_smoke_is_disabled_without_environment_flag(monkeypatch):
+    smoke, _ = _load_packaged_import_smoke()
+    monkeypatch.delenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", raising=False)
+
+    def unexpected_import(*args, **kwargs):
+        pytest.fail("disabled smoke must not import packaged dependencies")
+
+    monkeypatch.setattr(builtins, "__import__", unexpected_import)
+    assert smoke() is False
+
+
+@pytest.mark.parametrize("missing_module", ["cv2", "shiboken6", "opencc"])
+def test_packaged_import_smoke_fails_when_required_module_is_missing(monkeypatch, missing_module):
+    smoke, modules = _load_packaged_import_smoke()
+    monkeypatch.setenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", "1")
+    original_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == missing_module:
+            raise ModuleNotFoundError(f"No module named '{name}'", name=name)
+        if name == "PySide6.QtCore":
+            return SimpleNamespace(QObject=object)
+        if name == "shiboken6":
+            return SimpleNamespace(getCppPointer=lambda *_: (1,))
+        if name in modules:
+            return SimpleNamespace()
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(ModuleNotFoundError, match=missing_module):
+        smoke()
+
+
+def test_packaged_import_smoke_fails_when_shiboken_cpp_pointer_is_not_callable(monkeypatch):
+    smoke, modules = _load_packaged_import_smoke()
+    monkeypatch.setenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", "1")
+
+    original_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "shiboken6":
+            return SimpleNamespace(getCppPointer=None)
+        if name in modules:
+            return SimpleNamespace()
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        builtins,
+        "__import__",
+        fake_import,
+    )
+
+    with pytest.raises(ImportError, match=r"shiboken6\.getCppPointer is required"):
+        smoke()
+
+
+@pytest.mark.parametrize("pointer_result", [(), (0,), ("not-a-pointer",)])
+def test_packaged_import_smoke_fails_when_shiboken_cpp_pointer_is_invalid(monkeypatch, pointer_result):
+    smoke, _ = _load_packaged_import_smoke()
+    monkeypatch.setenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", "1")
+
+    def fake_import(name, *args, **kwargs):
+        if name == "PySide6.QtCore":
+            return SimpleNamespace(QObject=object)
+        return SimpleNamespace(getCppPointer=lambda *_: pointer_result)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(RuntimeError, match="getCppPointer"):
+        smoke()
+
+
+def test_packaged_import_smoke_imports_required_modules_and_accepts_cpp_pointer(monkeypatch):
+    smoke, modules = _load_packaged_import_smoke()
+    monkeypatch.setenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", "1")
+    imported = []
+    pointer_objects = []
+    opencc_calls = []
+    original_import = builtins.__import__
+
+    class FakeQObject:
+        pass
+
+    class FakeOpenCC:
+        def __init__(self, config):
+            opencc_calls.append(("config", config))
+
+        def convert(self, text):
+            opencc_calls.append(("convert", text))
+            return "簡體中文" if text == "简体中文" else text
+
+    def fake_import(name, *args, **kwargs):
+        if name == "PySide6.QtCore":
+            imported.append(name)
+            return SimpleNamespace(QObject=FakeQObject)
+        if name not in modules:
+            return original_import(name, *args, **kwargs)
+        imported.append(name)
+        if name == "opencc":
+            return SimpleNamespace(OpenCC=FakeOpenCC)
+
+        def get_cpp_pointer(obj):
+            pointer_objects.append(obj)
+            return (1,)
+
+        return SimpleNamespace(getCppPointer=get_cpp_pointer)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    assert smoke() is True
+    assert imported == [*modules[:2], "PySide6.QtCore", *modules[2:]]
+    assert {"cv2", "shiboken6"}.issubset(modules)
+    assert "opencc" in modules
+    assert len(pointer_objects) == 1
+    assert isinstance(pointer_objects[0], FakeQObject)
+    assert opencc_calls == [("config", "s2t"), ("convert", "简体中文")]
+
+
+def test_packaged_import_smoke_fails_when_opencc_translation_differs(monkeypatch):
+    smoke, modules = _load_packaged_import_smoke()
+    monkeypatch.setenv("CLOUDHIME_PACKAGED_IMPORT_SMOKE", "1")
+    original_import = builtins.__import__
+
+    class FakeQObject:
+        pass
+
+    class FakeOpenCC:
+        def __init__(self, config):
+            assert config == "s2t"
+
+        def convert(self, _text):
+            return "简体中文"
+
+    def fake_import(name, *args, **kwargs):
+        if name == "PySide6.QtCore":
+            return SimpleNamespace(QObject=FakeQObject)
+        if name == "opencc":
+            return SimpleNamespace(OpenCC=FakeOpenCC)
+        if name in modules:
+            return SimpleNamespace(getCppPointer=lambda *_: (1,))
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(RuntimeError, match="OpenCC s2t conversion"):
+        smoke()
 
 
 def test_release_build_contract_has_required_resources():
@@ -131,6 +298,36 @@ def test_release_build_uses_a_separate_hash_pinned_tool_lock():
     assert 'set "BUILD_REQUIREMENTS=requirements-build-win-amd64-py310.txt"' in build_script
     assert "%BUILD_REQUIREMENTS%" in build_script
     assert "--require-hashes" in build_script
+
+
+def test_release_build_confines_pyinstaller_clean_to_build_workspace():
+    root = Path(__file__).resolve().parents[1]
+    build_script = (root / "build_exe.bat").read_text(encoding="utf-8")
+    normalized_script = build_script.replace("\r\n", "\n")
+    config_assignment = 'set "PYINSTALLER_CONFIG_DIR=%CD%\\build\\pyinstaller-cache"'
+    config_line = next(line for line in build_script.splitlines() if "PYINSTALLER_CONFIG_DIR" in line)
+
+    first_pyinstaller = build_script.index("%PYTHON% -m PyInstaller")
+    clean_command = build_script.index("%PYTHON% -m PyInstaller --noconfirm --clean CloudHime.spec")
+    assert config_assignment in build_script
+    assert build_script.index(config_assignment) < first_pyinstaller < clean_command
+    assert "setlocal EnableExtensions" in normalized_script
+    assert "endlocal" in normalized_script[clean_command:]
+    assert "%LOCALAPPDATA%" not in config_line
+    assert "rmdir /s /q \"%CD%\\build\\pyinstaller-cache\"" not in build_script
+    assert "rmdir /s /q \"build\\pyinstaller-cache\"" not in build_script
+    assert "del /q \"%CD%\\build\\pyinstaller-cache\"" not in build_script
+
+
+def test_pyinstaller_config_resolves_cache_inside_isolated_config_dir(tmp_path, monkeypatch):
+    configure = pytest.importorskip("PyInstaller.configure")
+    isolated_config_dir = tmp_path / "pyinstaller-config"
+    monkeypatch.setenv("PYINSTALLER_CONFIG_DIR", str(isolated_config_dir))
+
+    cache_dir = Path(configure.get_config()["cachedir"]).resolve()
+
+    assert cache_dir.is_relative_to(isolated_config_dir.resolve())
+
 
 def _powershell_executable():
     return shutil.which("pwsh") or shutil.which("powershell")
@@ -313,6 +510,8 @@ def test_release_bundle_includes_knowledge_search_dependency_and_notice():
     assert "collect_all" not in spec
     assert "collect_submodules" in spec
     assert "collect_data_files" in spec
+    assert 'opencc_datas = collect_data_files("opencc_data")' in spec
+    assert "*opencc_datas" in spec
     assert "ddgs.ddgs" in spec
     assert "fake_useragent_datas" in spec
     assert "certifi_datas" in spec
@@ -360,6 +559,9 @@ def test_release_build_runs_frozen_dependency_smoke_before_preflight():
 
     smoke_env = "CLOUDHIME_PACKAGED_IMPORT_SMOKE"
     required_modules = (
+        "cv2",
+        "shiboken6",
+        "opencc",
         "ddgs",
         "lxml",
         "primp",
@@ -372,6 +574,8 @@ def test_release_build_runs_frozen_dependency_smoke_before_preflight():
     assert smoke_call_index < app_source.index("QApplication(sys.argv)")
     for module_name in required_modules:
         assert module_name in app_source
+    assert "getCppPointer" in app_source
+    assert 'OpenCC("s2t")' in app_source
 
     smoke_index = build_script.index('"%DIST_DIR%\\CloudHime.exe"')
     preflight_index = build_script.index("packaging\\verify_release_dist.ps1")

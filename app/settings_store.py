@@ -287,10 +287,26 @@ def normalize_settings_payload(
         ui_language if ui_language is not None else normalized.get("ui_language", localization.DEFAULT_UI_LANGUAGE),
         fallback=localization.DEFAULT_UI_LANGUAGE,
     )
+    manga_text_direction = normalized.get("manga_text_direction", "horizontal")
+    normalized["manga_text_direction"] = (
+        manga_text_direction
+        if isinstance(manga_text_direction, str)
+        and manga_text_direction in {"horizontal", "auto", "vertical"}
+        else "horizontal"
+    )
+    windows_ocr_language = normalized.get("windows_ocr_language", "ja-JP")
+    normalized["windows_ocr_language"] = (
+        windows_ocr_language
+        if isinstance(windows_ocr_language, str)
+        and windows_ocr_language in {"ja-JP", "zh-Hant-TW"}
+        else "ja-JP"
+    )
     normalized["local_gemma_temperature"] = clamp_local_gemma_temperature(normalized.get("local_gemma_temperature", 0.2))
     normalized["local_gemma_repeat_penalty"] = clamp_local_gemma_repeat_penalty(normalized.get("local_gemma_repeat_penalty", 1.15))
     normalized["use_gemma_translation"] = coerce_bool(normalized.get("use_gemma_translation", False))
     normalized["auto_threshold_enabled"] = coerce_bool(normalized.get("auto_threshold_enabled", False))
+    # Existing profiles already use the manga heuristics; retain that behavior.
+    normalized["manga_mode_enabled"] = coerce_bool(normalized.get("manga_mode_enabled", True), fallback=True)
     normalized["google_ocr_enabled"] = coerce_bool(normalized.get("google_ocr_enabled", False))
     normalized["gemma_auto_switch_enabled"] = coerce_bool(normalized.get("gemma_auto_switch_enabled", False))
     normalized["local_multimodal_enabled"] = coerce_bool(normalized.get("local_multimodal_enabled", False))

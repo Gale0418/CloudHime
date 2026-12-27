@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from difflib import SequenceMatcher
 import unicodedata
 from typing import Any, Iterable, Mapping
@@ -16,6 +15,7 @@ MAX_ALIASES = 20
 MAX_SOURCE_IDS = 20
 MAX_CONTEXT_CHARS = 10_000
 DEFAULT_FUZZY_THRESHOLD = 0.72
+_MATCH_PRIORITY = {"exact": 0, "casefold": 1, "contains": 2, "fuzzy": 3}
 _UNSAFE_CATEGORIES = {"Cc", "Cf", "Cs"}
 
 
@@ -67,12 +67,9 @@ def _request_limit(value: Any) -> int:
 
 
 def _threshold(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
         raise KnowledgeRetrievalError("fuzzy_threshold must be a finite number from 0 to 1")
-    result = float(value)
-    if not math.isfinite(result) or not 0 <= result <= 1:
-        raise KnowledgeRetrievalError("fuzzy_threshold must be a finite number from 0 to 1")
-    return result
+    return float(value)
 
 
 def _pack_identity(pack: Mapping[str, Any]) -> tuple[str, int]:
@@ -107,8 +104,9 @@ def _entry_candidates(entry: Mapping[str, Any]) -> tuple[str, str, tuple[str, ..
     seen = {_folded(name)}
     for raw_alias in raw_aliases:
         alias = _clean_text(raw_alias, "entry alias", required=True)
-        if _folded(alias) not in seen:
-            seen.add(_folded(alias))
+        folded = _folded(alias)
+        if folded not in seen:
+            seen.add(folded)
             aliases.append(alias)
     raw_sources = entry.get("source_ids", [])
     if raw_sources is None:
@@ -125,21 +123,23 @@ def _entry_candidates(entry: Mapping[str, Any]) -> tuple[str, str, tuple[str, ..
     return name, kind, tuple(aliases), source_ids, description
 
 
-def _match(query: str, term: str, fuzzy_threshold: float) -> tuple[str, float] | None:
-    compact_query = _compact(query)
+def _match(
+    compact_query: str, folded_query: str, term: str, fuzzy_threshold: float,
+) -> tuple[str, float] | None:
     compact_term = _compact(term)
-    folded_query = compact_query.casefold()
     folded_term = compact_term.casefold()
     if compact_query == compact_term:
         return "exact", 1.0
     if folded_query == folded_term:
         return "casefold", 0.98
     if len(folded_term) >= 2 and folded_term in folded_query:
-        coverage = len(folded_term) / max(len(folded_query), len(folded_term))
-        return "contains", round(0.93 + min(coverage, 1.0) * 0.05, 4)
-    if len(folded_query) < 3 or len(folded_term) < 3:
+        coverage = len(folded_term) / len(folded_query)
+        return "contains", round(0.93 + coverage * 0.05, 4)
+    q_len, t_len = len(folded_query), len(folded_term)
+    if not (3 <= q_len <= MAX_FUZZY_LENGTH and 3 <= t_len <= MAX_FUZZY_LENGTH):
         return None
-    if len(folded_query) > MAX_FUZZY_LENGTH or len(folded_term) > MAX_FUZZY_LENGTH:
+    # Even a complete match of the shorter string cannot exceed this ratio.
+    if 2 * min(q_len, t_len) / (q_len + t_len) < fuzzy_threshold:
         return None
     score = SequenceMatcher(None, folded_query, folded_term).ratio()
     if score >= fuzzy_threshold:
@@ -163,6 +163,8 @@ def retrieve(
     if not isinstance(raw_entries, list):
         return ()
 
+    compact_query = _compact(query_text)
+    folded_query = compact_query.casefold()
     ranked: list[RetrievalHit] = []
     for raw_entry in raw_entries[:MAX_ENTRIES]:
         if not isinstance(raw_entry, dict):
@@ -173,18 +175,14 @@ def retrieve(
             continue
         best: tuple[str, float, str] | None = None
         for term in (name, *aliases):
-            match = _match(query_text, term, threshold)
+            match = _match(compact_query, folded_query, term, threshold)
             if match is None:
                 continue
-            candidate = (match[0], match[1], term)
-            if best is None or (
-                {"exact": 0, "casefold": 1, "contains": 2, "fuzzy": 3}[candidate[0]],
-                -candidate[1],
-            ) < (
-                {"exact": 0, "casefold": 1, "contains": 2, "fuzzy": 3}[best[0]],
-                -best[1],
-            ):
-                best = candidate
+            match_type, score = match
+            if best is None or (_MATCH_PRIORITY[match_type], -score) < (_MATCH_PRIORITY[best[0]], -best[1]):
+                best = match_type, score, term
+                if match_type == "exact":
+                    break
         if best is None:
             continue
         ranked.append(
@@ -203,7 +201,7 @@ def retrieve(
         )
     ranked.sort(
         key=lambda hit: (
-            {"exact": 0, "casefold": 1, "contains": 2, "fuzzy": 3}.get(hit.match_type, 4),
+            _MATCH_PRIORITY[hit.match_type],
             -hit.score,
             _folded(hit.name),
         )

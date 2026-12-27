@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
@@ -69,9 +70,11 @@ def _to_int_box(x: float, y: float, w: float, h: float) -> OCRBox:
 def _box_from_points(points: Sequence[Sequence[float]]) -> OCRBox:
     xs = [float(p[0]) for p in points]
     ys = [float(p[1]) for p in points]
-    x1, x2 = min(xs), max(xs)
-    y1, y2 = min(ys), max(ys)
-    return _to_int_box(x1, y1, x2 - x1, y2 - y1)
+    # Round the rectangle edges outwards: truncating its width separately can
+    # clip the right/bottom edges of fractional OCR quadrilaterals.
+    left, top = math.floor(min(xs)), math.floor(min(ys))
+    right, bottom = math.ceil(max(xs)), math.ceil(max(ys))
+    return OCRBox(left, top, max(1, right - left), max(1, bottom - top))
 
 
 def _ensure_bgr(image: np.ndarray) -> np.ndarray:
@@ -85,11 +88,21 @@ def _ensure_bgr(image: np.ndarray) -> np.ndarray:
 class WindowsOCRBackend(OCRBackend):
     name = "windows"
 
+    @staticmethod
+    def _box_from_winrt_rect(rect) -> OCRBox:
+        """Convert a WinRT pixel Rect to an enclosing integer bbox."""
+        left = math.floor(float(rect.x))
+        top = math.floor(float(rect.y))
+        right = math.ceil(float(rect.x) + float(rect.width))
+        bottom = math.ceil(float(rect.y) + float(rect.height))
+        return OCRBox(left, top, max(1, right - left), max(1, bottom - top))
+
     def __init__(self):
         self._available = False
         self._engine = None
         self._init_error = ""
         self._language = None
+        self._preferred_language = "ja-JP"
         self._mode = "winrt"
         self._recognize_lock = threading.Lock()
         try:
@@ -119,6 +132,24 @@ class WindowsOCRBackend(OCRBackend):
 
     def available(self) -> bool:
         return self._available
+
+    @property
+    def effective_language(self) -> str:
+        with self._recognize_lock:
+            return self._language or ""
+
+    def set_preferred_language(self, language: str) -> str:
+        """Set the preferred WinRT OCR language and invalidate its cached engine."""
+        language = str(language or "").strip()
+        if language not in {"ja-JP", "zh-Hant-TW"}:
+            language = "ja-JP"
+        with self._recognize_lock:
+            if language != self._preferred_language:
+                self._preferred_language = language
+                self._engine = None
+                self._language = None
+                self._init_error = ""
+        return language
 
     def _run_coroutine_sync(self, coroutine):
         try:
@@ -157,13 +188,27 @@ class WindowsOCRBackend(OCRBackend):
                 last_error = self._bounded_exception_detail(exc)
             return self._engine
 
-        try:
-            preferred_language = self._Language("ja-JP")
-            if self._OcrEngine.is_language_supported(preferred_language):
-                if try_create(preferred_language) is not None:
-                    return self._engine
-        except Exception as exc:
-            last_error = self._bounded_exception_detail(exc)
+        def record_effective_language(fallback: str = "") -> None:
+            try:
+                actual_tag = str(
+                    self._engine.recognizer_language.language_tag or ""
+                ).strip()
+            except Exception:
+                actual_tag = ""
+            self._language = actual_tag or fallback
+
+        language_order = [self._preferred_language]
+        if self._preferred_language != "ja-JP":
+            language_order.append("ja-JP")
+        for language_tag in language_order:
+            try:
+                preferred_language = self._Language(language_tag)
+                if self._OcrEngine.is_language_supported(preferred_language):
+                    if try_create(preferred_language) is not None:
+                        record_effective_language(language_tag)
+                        return self._engine
+            except Exception as exc:
+                last_error = self._bounded_exception_detail(exc)
 
         try:
             self._engine = self._OcrEngine.try_create_from_user_profile_languages()
@@ -171,13 +216,16 @@ class WindowsOCRBackend(OCRBackend):
             self._engine = None
             last_error = self._bounded_exception_detail(exc)
         if self._engine is not None:
+            record_effective_language()
             return self._engine
 
         try:
             available_languages = self._OcrEngine.available_recognizer_languages
             for available_language in available_languages:
                 language_tag = str(getattr(available_language, "language_tag", "") or "").strip()
-                if not language_tag or language_tag.casefold() == "ja-jp":
+                if not language_tag or language_tag.casefold() in {
+                    tag.casefold() for tag in language_order
+                }:
                     continue
                 try:
                     language = self._Language(language_tag)
@@ -185,6 +233,7 @@ class WindowsOCRBackend(OCRBackend):
                     last_error = self._bounded_exception_detail(exc)
                     continue
                 if try_create(language) is not None:
+                    record_effective_language(language_tag)
                     return self._engine
         except Exception as exc:
             last_error = self._bounded_exception_detail(exc)
@@ -253,7 +302,7 @@ class WindowsOCRBackend(OCRBackend):
                 rect = getattr(word, "bounding_rect", None)
                 if rect is None:
                     continue
-                word_box = _to_int_box(rect.x, rect.y, rect.width, rect.height)
+                word_box = self._box_from_winrt_rect(rect)
                 if line_box is None:
                     line_box = word_box
                 else:
@@ -266,7 +315,7 @@ class WindowsOCRBackend(OCRBackend):
             if line_box is None:
                 rect = getattr(line, "bounding_rect", None)
                 if rect is not None:
-                    line_box = _to_int_box(rect.x, rect.y, rect.width, rect.height)
+                    line_box = self._box_from_winrt_rect(rect)
                 else:
                     line_box = OCRBox(0, 0, 1, 1)
             lines.append(OCRLine(line_text, line_box, None, tuple(words)))
@@ -432,6 +481,9 @@ class RapidOCRBackend(OCRBackend):
         self._available = False
         self._ocr = None
         self._init_error = None
+        # Threshold/orientation candidates can call the same backend from
+        # several worker threads. RapidOCR mutates shared state on each call.
+        self._recognize_lock = threading.Lock()
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
@@ -462,6 +514,10 @@ class RapidOCRBackend(OCRBackend):
         return self._ocr
 
     def recognize(self, image: np.ndarray) -> OCRResult:
+        with self._recognize_lock:
+            return self._recognize_once(image)
+
+    def _recognize_once(self, image: np.ndarray) -> OCRResult:
         ocr = self._get_ocr()
         if ocr is None:
             message = str(self._init_error or "rapidocr_unavailable")
@@ -471,6 +527,28 @@ class RapidOCRBackend(OCRBackend):
             items = ocr(image)
         except Exception as exc:
             return OCRResult(self.name, (), error=str(exc))
+        # rapidocr >= 3 returns a RapidOCROutput with separate arrays; the
+        # older rapidocr_onnxruntime returns (rows, timing).  Do not rely on
+        # numpy array truthiness or silently truncate mismatched output arrays.
+        if hasattr(items, "boxes") and hasattr(items, "txts"):
+            boxes = items.boxes
+            texts = items.txts
+            scores = getattr(items, "scores", None)
+            try:
+                if boxes is None and texts is None:
+                    if scores is None or len(scores) == 0:
+                        return OCRResult(self.name, ())
+                    return OCRResult(self.name, (), error="rapidocr_incomplete_result")
+                if boxes is None or texts is None or len(boxes) != len(texts):
+                    return OCRResult(self.name, (), error="rapidocr_incomplete_result")
+                if scores is not None and len(scores) != len(texts):
+                    return OCRResult(self.name, (), error="rapidocr_incomplete_result")
+                items = [
+                    (boxes[index], texts[index], scores[index] if scores is not None else None)
+                    for index in range(len(texts))
+                ]
+            except (TypeError, ValueError, IndexError):
+                return OCRResult(self.name, (), error="rapidocr_invalid_result")
         if isinstance(items, tuple) and len(items) >= 1:
             items = items[0]
         lines: list[OCRLine] = []
@@ -487,7 +565,10 @@ class RapidOCRBackend(OCRBackend):
                     confidence = float(item[2])
                 except Exception:
                     confidence = None
-            box = _box_from_points(box_points)
+            try:
+                box = _box_from_points(box_points)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                continue
             lines.append(OCRLine(text, box, confidence, (OCRWord(text, box, confidence),)))
         return OCRResult(self.name, tuple(lines))
 

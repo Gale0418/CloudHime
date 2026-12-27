@@ -39,18 +39,19 @@ def test_settings_window_theme_polish(qtbot, monkeypatch):
         theme = resolve_theme(mode)
 
         backdrop_style = settings.backdrop_panel.styleSheet()
-        expected_surface = (
-            "#121212" if mode == "high_contrast"
-            else "#23263D" if mode == "dark"
-            else "#F8F7FD"
-        )
         if mode == "high_contrast":
-            assert f"background:{expected_surface};" in backdrop_style
+            assert "background-color:#121212;" in backdrop_style
             assert "background-image" not in backdrop_style
         else:
-            assert f"background:{expected_surface};" in backdrop_style
+            assert "background-image: url(" in backdrop_style
+            assert "background-color:rgba(" in backdrop_style
+            assert "background:transparent" in settings.settings_pages.styleSheet()
             assert "border-image:url(" not in backdrop_style
             assert not QPixmap(settings._celestial_image_path).isNull()
+            assert ("rgba(255, 255, 255, 188)" in settings.card_ocr.styleSheet()) if mode == "light" else ("rgba(24, 24, 48, 174)" in settings.card_ocr.styleSheet())
+            assert "QFrame#settingsOcrCard" in settings.card_ocr.styleSheet()
+            assert "QFrame {" not in settings.card_ocr.styleSheet()
+            assert "background:transparent" in settings.settings_pages.widget(1).styleSheet()
         assert f"color: {theme.text};" in settings.lbl_page_title.styleSheet()
         subtitle_color = theme.text if mode == "high_contrast" else ("#C5C2D7" if mode == "dark" else "#615B72")
         assert f"color: {subtitle_color};" in settings.lbl_page_subtitle.styleSheet()
@@ -82,7 +83,12 @@ def test_settings_window_theme_polish(qtbot, monkeypatch):
         assert "QTabBar::tab:focus" in tab_style
         assert settings.princess_portrait.isVisible() is (mode != "high_contrast")
         if mode != "high_contrast":
-            assert "rgba(" in settings.settings_pages.styleSheet()
+            assert "background:transparent" in settings.settings_pages.styleSheet()
+            expected_page_surface = "rgba(255, 255, 255, 188)" if mode == "light" else "rgba(24, 24, 48, 174)"
+            assert expected_page_surface in settings.settings_pages.styleSheet()
+        else:
+            assert "QWidget#celestialResearchContent, QWidget#celestialAppearanceContent {background:#121212;" in settings.settings_pages.styleSheet()
+        assert "QComboBox:disabled" in settings.cmb_windows_ocr_language.styleSheet()
 
         assert settings.lbl_random_scan_summary.styleSheet() == theme.pill_qss("accent")
         assert settings.lbl_auto_threshold_refresh_summary.styleSheet() == theme.pill_qss("accent")
@@ -243,7 +249,7 @@ def test_settings_portrait_survives_compact_resize_and_theme_changes(qtbot, monk
     assert settings.princess_portrait.isVisible()
     assert not settings.princess_portrait.grab().toImage().isNull()
     assert settings.grab().save(str(tmp_path / "settings-compact.png"))
-    assert settings.backdrop_panel.styleSheet().find("background-image") == -1
+    assert "background-image: url(" in settings.backdrop_panel.styleSheet()
     colors = {
         settings.princess_portrait.grab().toImage().pixelColor(x, y).rgba()
         for x in range(0, settings.princess_portrait.width(), 12)
@@ -372,7 +378,7 @@ def test_settings_language_tabs_and_high_contrast_disable_portrait(qtbot, monkey
 
     settings.update_theme("high_contrast")
     assert not settings.princess_portrait.isVisible()
-    assert "background:#121212;" in settings.backdrop_panel.styleSheet()
+    assert "background-color:#121212;" in settings.backdrop_panel.styleSheet()
     assert "background-image" not in settings.backdrop_panel.styleSheet()
     high_contrast = resolve_theme("high_contrast")
     assert high_contrast.settings_shell_bg == "#121212"

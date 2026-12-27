@@ -1,5 +1,8 @@
 import json
+import time
+from threading import Event, Thread
 from urllib import error
+from unittest.mock import Mock
 
 import pytest
 from deep_translator.exceptions import TooManyRequests
@@ -9,12 +12,16 @@ from dev_local_gemma_provider import LocalGemmaProvider
 from translation_providers import GoogleTranslationProvider
 from translation_providers import (
     GemmaTranslationProvider,
+    GemmaRateLimitError,
     LocalMultimodalProvider,
     LocalRequestCancelled,
+    SUPPORTED_GEMMA_MODEL_NAMES,
     classify_region_vision_failure,
 )
 from translation_helpers import build_gemma_prompt
+from translation_contracts import TranslationResult
 from provider_runtime import RuntimeCredentialPool
+import google_translation_transport as google_transport
 
 
 def test_google_provider_does_not_expose_stream_translation():
@@ -29,12 +36,11 @@ def test_provider_target_defaults_use_configured_language(monkeypatch):
     google._get_translator = lambda source, target: google_targets.append(target) or FakeTranslator("ok")
     google.translate("你好")
     google.translate_batch(["你好"])
-    assert google_targets == ["en", "en"]
+    assert google_targets == ["en"]
 
     gemma_prompts = []
     gemma = GemmaTranslationProvider(
-        google_api_key="test-key", target_lang="en", gemma_model="gemma-test",
-        supported_models=("gemma-test",),
+        google_api_key="test-key", target_lang="en", gemma_model="gemma-4-31b-it",
     )
     gemma._request = lambda _model, prompt, **_kwargs: (
         gemma_prompts.append(prompt)
@@ -68,6 +74,96 @@ class FakeTranslator:
     def translate(self, text):
         self.calls.append(text)
         return self.response if self.response is not None else text
+
+
+def test_google_provider_injects_transport_checker_and_cancellation_skips_cache(monkeypatch):
+    entered_request = Event()
+    release_request = Event()
+    cancelled = Event()
+    provider_done = Event()
+    provider_errors = []
+    calls = []
+
+    class BlockingResponse:
+        status_code = 200
+        headers = {}
+        encoding = "utf-8"
+
+        def __enter__(self):
+            entered_request.set()
+            assert release_request.wait(timeout=2)
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def iter_content(self, chunk_size):
+            assert chunk_size == google_transport.READ_CHUNK_BYTES
+            yield json.dumps([[['holder translated', 'src']]]).encode()
+
+    response = BlockingResponse()
+    monkeypatch.setattr(
+        google_transport.requests,
+        "get",
+        lambda *_args, **_kwargs: calls.append(True) or response,
+    )
+    translator = google_transport.GoogleTranslator(source="en", target="zh-TW")
+    provider = GoogleTranslationProvider(cancelled=cancelled.is_set)
+    provider._get_translator = lambda *_args: translator
+    first = Thread(target=lambda: translator.translate("holder"))
+
+    def translate_batch():
+        try:
+            provider.translate_batch(["hello"], source_lang="en")
+        except Exception as exc:
+            provider_errors.append(exc)
+        finally:
+            provider_done.set()
+
+    waiting = Thread(target=translate_batch)
+    first.start()
+    assert entered_request.wait(timeout=2)
+    waiting.start()
+    with google_transport._request_gate:
+        assert google_transport._request_gate.wait_for(
+            lambda: len(google_transport._request_waiters) == 1, timeout=2
+        )
+    cancelled.set()
+    assert provider_done.wait(timeout=2)
+    with google_transport._request_gate:
+        assert not google_transport._request_waiters
+    release_request.set()
+    first.join(timeout=2)
+    waiting.join(timeout=2)
+
+    from translation_orchestrator import TranslationCancelled
+
+    assert not first.is_alive()
+    assert not waiting.is_alive()
+    assert len(calls) == 1
+    assert len(provider_errors) == 1
+    assert isinstance(provider_errors[0], TranslationCancelled)
+    assert provider._translation_cache == {}
+
+
+@pytest.mark.parametrize("target", ["en", "ja"])
+def test_google_provider_keeps_han_only_source_automatic_for_chinese_or_japanese(target):
+    provider = GoogleTranslationProvider(target_lang=target)
+    routes = []
+    provider._get_translator = lambda source, dest: routes.append((source, dest)) or FakeTranslator("translated")
+
+    provider.translate("我們出發吧")
+    assert routes == [("auto", target)]
+
+
+def test_google_provider_recognizes_japanese_kana_and_preserves_explicit_source():
+    provider = GoogleTranslationProvider(target_lang="en")
+    routes = []
+    provider._get_translator = lambda source, dest: routes.append((source, dest)) or FakeTranslator("translated")
+
+    provider.translate("気を付けて")
+    provider.translate("戦闘開始", source_lang="ja")
+    assert routes == [("ja", "en"), ("ja", "en")]
 
 
 def test_google_provider_applies_dictionary_before_single_translation():
@@ -123,6 +219,54 @@ def test_google_provider_packs_batch_by_dictionary_expanded_length_and_caches_hi
     assert [result.text for result in second] == [result.text for result in first]
     assert all(result.from_cache for result in second)
     assert len(translator.calls) == call_count
+
+
+def test_google_batch_reuses_individual_translation_cache_entries():
+    provider = GoogleTranslationProvider()
+    translator = FakeTranslator()
+    provider._get_translator = lambda source_lang, target_lang: translator
+
+    individual = provider.translate("hello", source_lang="en")
+    results = provider.translate_batch(["hello", "world"], source_lang="en")
+
+    assert individual.text == "hello"
+    assert [result.text for result in results] == ["hello", "world"]
+    assert [result.from_cache for result in results] == [True, False]
+    assert translator.calls == ["hello", "world"]
+
+
+def test_google_batch_reuses_partial_cache_and_preserves_original_order():
+    provider = GoogleTranslationProvider()
+    translator = FakeTranslator()
+    provider._get_translator = lambda source_lang, target_lang: translator
+
+    first = provider.translate_batch(["first", "second"], source_lang="en")
+    call_count = len(translator.calls)
+    results = provider.translate_batch(
+        ["second", "new", "first", "second"],
+        source_lang="en",
+    )
+
+    assert [result.text for result in results] == ["second", "new", "first", "second"]
+    assert [result.from_cache for result in results] == [True, False, True, True]
+    assert len(translator.calls) == call_count + 1
+    assert translator.calls[-1] == "new"
+    assert all(result.text for result in first)
+
+
+def test_google_batch_deduplicates_repeated_uncached_items():
+    provider = GoogleTranslationProvider()
+    translator = FakeTranslator()
+    provider._get_translator = lambda source_lang, target_lang: translator
+
+    results = provider.translate_batch(
+        ["repeat", "other", "repeat", "repeat"],
+        source_lang="en",
+    )
+
+    assert [result.text for result in results] == ["repeat", "other", "repeat", "repeat"]
+    assert translator.calls == ["repeat\nother"]
+    assert not any(result.from_cache for result in results)
 
 
 def test_google_provider_rejects_extreme_input_before_translation():
@@ -189,6 +333,120 @@ def test_google_provider_cancellation_stops_before_second_long_text_chunk():
         provider.translate("word " * 3000, source_lang="en")
     assert len(translator.calls) == 1
     assert provider._translation_cache == {}
+
+
+def test_google_provider_cancellation_prevents_single_cache_hit_return():
+    cancelled = {"value": False}
+    provider = GoogleTranslationProvider(cancelled=lambda: cancelled["value"])
+    provider._remember(("en", "hello", "zh-TW"), "cached translation")
+    cache_before = dict(provider._translation_cache)
+    get_cached = provider._get_cached
+
+    def cancel_after_cache_lookup(cache_key):
+        cached = get_cached(cache_key)
+        cancelled["value"] = True
+        return cached
+
+    provider._get_cached = cancel_after_cache_lookup
+    provider._get_translator = lambda *_args: pytest.fail("cancelled cache hit must not dispatch")
+
+    from translation_orchestrator import TranslationCancelled
+
+    with pytest.raises(TranslationCancelled, match="translation_cancelled"):
+        provider.translate("hello", source_lang="en")
+    assert provider._translation_cache == cache_before
+
+
+@pytest.mark.parametrize("operation", ["single", "batch"])
+def test_google_provider_cancellation_before_cache_processing_avoids_requests(operation):
+    provider = GoogleTranslationProvider(cancelled=lambda: True)
+    provider._get_translator = lambda *_args: pytest.fail("cancelled input must not dispatch")
+
+    from translation_orchestrator import TranslationCancelled
+
+    with pytest.raises(TranslationCancelled, match="translation_cancelled"):
+        if operation == "single":
+            provider.translate("hello", source_lang="en")
+        else:
+            provider.translate_batch(["hello"], source_lang="en")
+    assert provider._translation_cache == {}
+
+
+@pytest.mark.parametrize("cache_kind", ["batch", "partial"])
+def test_google_provider_cancellation_prevents_batch_cache_hit_return(cache_kind):
+    cancelled = {"value": False}
+    provider = GoogleTranslationProvider(cancelled=lambda: cancelled["value"])
+    if cache_kind == "batch":
+        provider._remember(
+            ("google-batch", "en", ("hello",), "zh-TW"),
+            ["cached translation"],
+        )
+        texts = ["hello"]
+    else:
+        provider._remember(("en", "hello", "zh-TW"), "cached translation")
+        texts = ["hello", "world"]
+    cache_before = dict(provider._translation_cache)
+    get_cached = provider._get_cached
+
+    def cancel_after_cache_lookup(cache_key):
+        cached = get_cached(cache_key)
+        cancelled["value"] = True
+        return cached
+
+    provider._get_cached = cancel_after_cache_lookup
+    provider._get_translator = lambda *_args: pytest.fail("cancelled cache hit must not dispatch")
+
+    from translation_orchestrator import TranslationCancelled
+
+    with pytest.raises(TranslationCancelled, match="translation_cancelled"):
+        provider.translate_batch(texts, source_lang="en")
+    assert provider._translation_cache == cache_before
+
+
+def test_google_provider_cancellation_before_cache_commit_does_not_write_single_result(
+    monkeypatch,
+):
+    cancelled = {"value": False}
+    provider = GoogleTranslationProvider(cancelled=lambda: cancelled["value"])
+    monkeypatch.setattr(
+        "translation_providers._translate_google_bounded",
+        lambda *_args, **_kwargs: cancelled.__setitem__("value", True) or "translated",
+    )
+
+    from translation_orchestrator import TranslationCancelled
+
+    with pytest.raises(TranslationCancelled, match="translation_cancelled"):
+        provider.translate("hello", source_lang="en")
+    assert provider._translation_cache == {}
+
+
+def test_google_provider_batch_cancellation_before_cache_commit_writes_nothing():
+    cancelled = {"value": False}
+
+    class CancelsAfterRequest(FakeTranslator):
+        def translate(self, text):
+            self.calls.append(text)
+            cancelled["value"] = True
+            return "translated first\ntranslated second"
+
+    provider = GoogleTranslationProvider(cancelled=lambda: cancelled["value"])
+    translator = CancelsAfterRequest()
+    provider._get_translator = lambda source, target: translator
+
+    from translation_orchestrator import TranslationCancelled
+
+    with pytest.raises(TranslationCancelled, match="translation_cancelled"):
+        provider.translate_batch(["first", "second"], source_lang="en")
+    assert translator.calls == ["first\nsecond"]
+    assert provider._translation_cache == {}
+
+
+def test_google_provider_preserves_empty_input_shortcuts_when_cancelled():
+    provider = GoogleTranslationProvider(cancelled=lambda: True)
+
+    assert provider.translate("   ").text == ""
+    assert provider.translate_batch([]) == []
+    assert provider.translate_batch([""]) == []
 
 
 def test_google_provider_ignores_early_punctuation_when_splitting():
@@ -557,7 +815,154 @@ def test_screenshot_debug_log_reports_lengths_without_model_or_ocr_text():
     assert "last_raw_len=" in rendered
     assert secret not in rendered
     assert "OCR_SECRET" not in rendered
-def test_remote_request_sampling_fields_follow_model_capability(monkeypatch):
+
+
+def _empty_gemma_screenshot_provider(monkeypatch):
+    provider = GemmaTranslationProvider(
+        google_api_key="test-key",
+        gemma_model="gemma-4-31b-it",
+    )
+    provider._resolve_model = lambda: "gemma-4-31b-it"
+    provider._can_call = lambda _model: True
+    provider._request = lambda *_args, **_kwargs: {
+        "candidates": [{"content": {"parts": [{"text": ""}]}}]
+    }
+    provider.translate = lambda *_args, **_kwargs: TranslationResult(
+        text="", provider="gemma", model="gemma-4-31b-it"
+    )
+    monkeypatch.setattr(
+        "translation_providers.GoogleTranslator",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("screenshot provider must not create an ungated Google translator")
+        ),
+    )
+    return provider
+
+
+def test_gemma_screenshot_google_fallback_uses_injected_callback_and_records_provenance(monkeypatch):
+    provider = _empty_gemma_screenshot_provider(monkeypatch)
+    google_calls = []
+
+    result = provider.translate_screenshot(
+        [{"inline_data": {"data": "offline"}}],
+        target_lang="zh-TW",
+        source_text_hint="Good morning",
+        google_fallback_allowed=True,
+        google_fallback=lambda text: google_calls.append(text) or "早安",
+    )
+
+    assert google_calls == ["Good morning"]
+    assert result.text == "早安"
+    assert result.provider == "google"
+    assert result.requested_provider == "gemma"
+    assert result.fallback_reason == "screenshot_fallback"
+
+
+def test_gemma_screenshot_without_ocr_hint_never_uses_google_fallback(monkeypatch):
+    provider = _empty_gemma_screenshot_provider(monkeypatch)
+    google_calls = []
+
+    with pytest.raises(ValueError, match="empty_gemma_screenshot_response"):
+        provider.translate_screenshot(
+            [{"inline_data": {"data": "offline"}}],
+            target_lang="zh-TW",
+            google_fallback_allowed=True,
+            google_fallback=lambda text: google_calls.append(text) or "早安",
+        )
+
+    assert google_calls == []
+
+
+def test_gemma_screenshot_empty_response_does_not_call_disallowed_google_callback(monkeypatch):
+    provider = _empty_gemma_screenshot_provider(monkeypatch)
+    google_fallback = Mock(return_value="早安")
+
+    with pytest.raises(ValueError, match="empty_gemma_screenshot_response"):
+        provider.translate_screenshot(
+            [{"inline_data": {"data": "offline"}}],
+            target_lang="zh-TW",
+            source_text_hint="Good morning",
+            google_fallback_allowed=False,
+            google_fallback=google_fallback,
+        )
+
+    google_fallback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("allowed", "expected_provider", "expected_text"),
+    [
+        (False, "gemma", "Gemma 翻譯"),
+        (True, "google", "早安"),
+    ],
+)
+def test_gemma_screenshot_valid_output_honors_google_callback_permission(
+    monkeypatch, allowed, expected_provider, expected_text
+):
+    provider = GemmaTranslationProvider(
+        google_api_key="test-key",
+        gemma_model="gemma-4-31b-it",
+    )
+    provider._resolve_model = lambda: "gemma-4-31b-it"
+    provider._can_call = lambda _model: True
+    provider._request = lambda *_args, **_kwargs: {
+        "candidates": [{"content": {"parts": [{"text": "今天過得很好"}]}}]
+    }
+    provider._should_fallback_to_text_translation = lambda *_args: True
+    provider.translate = lambda *_args, **_kwargs: TranslationResult(
+        text="Gemma 翻譯", provider="gemma", model="gemma-4-31b-it"
+    )
+    google_fallback = Mock(return_value="早安")
+
+    result = provider.translate_screenshot(
+        [{"inline_data": {"data": "offline"}}],
+        target_lang="zh-TW",
+        source_text_hint="Good morning",
+        google_fallback_allowed=allowed,
+        google_fallback=google_fallback,
+    )
+
+    assert result.provider == expected_provider
+    assert result.text == expected_text
+    if allowed:
+        google_fallback.assert_called_once_with("Good morning")
+    else:
+        google_fallback.assert_not_called()
+
+
+def test_gemma_screenshot_cache_does_not_cross_google_route_toggle(monkeypatch):
+    provider = _empty_gemma_screenshot_provider(monkeypatch)
+    empty_payload = {"candidates": [{"content": {"parts": [{"text": ""}]}}]}
+    gemma_payload = {
+        "candidates": [{"content": {"parts": [{"text": "今天過得很好"}]}}]
+    }
+    requests = iter((empty_payload, empty_payload, empty_payload, gemma_payload))
+    provider._request = lambda *_args, **_kwargs: next(requests)
+    google_calls = []
+
+    allowed_result = provider.translate_screenshot(
+        [{"inline_data": {"data": "same-image"}}],
+        target_lang="zh-TW",
+        source_text_hint="Good morning",
+        google_fallback_allowed=True,
+        google_fallback=lambda text: google_calls.append(text) or "早安",
+    )
+    denied_callback_calls = []
+    denied_result = provider.translate_screenshot(
+        [{"inline_data": {"data": "same-image"}}],
+        target_lang="zh-TW",
+        source_text_hint="Good morning",
+        google_fallback_allowed=False,
+        google_fallback=lambda text: denied_callback_calls.append(text) or "早安",
+    )
+
+    assert allowed_result.text == "早安"
+    assert allowed_result.provider == "google"
+    assert denied_result.text == "今天過得很好"
+    assert denied_result.provider == "gemma"
+    assert denied_callback_calls == []
+    assert google_calls == ["Good morning"]
+def test_remote_provider_rejects_gemini_and_keeps_free_gemma_sampling_policy(monkeypatch):
     payloads = []
 
     class Response:
@@ -575,22 +980,61 @@ def test_remote_request_sampling_fields_follow_model_capability(monkeypatch):
         return Response()
 
     monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
+    provider = GemmaTranslationProvider(google_api_key="test-key")
+    with pytest.raises(ValueError, match="unsupported_google_model"):
+        provider._request("gemini-3.5-flash", "hello")
+    provider._request("gemma-4-31b-it", "hello")
+
+    assert len(payloads) == 1
+    gemma_config = payloads[0]["generationConfig"]
+    assert gemma_config["temperature"] == 0.2
+    assert gemma_config["thinkingConfig"] == {"thinkingLevel": "minimal"}
+
+
+def test_untrusted_google_model_names_are_not_sent_from_direct_request_boundaries(monkeypatch):
+    calls = []
+    monkeypatch.setattr("translation_providers.request.urlopen", lambda *a, **k: calls.append((a, k)))
     provider = GemmaTranslationProvider(
         google_api_key="test-key",
         gemma_model="gemini-3.5-flash",
+        supported_models=("gemini-3.5-flash", "attacker-model"),
     )
 
-    provider._request("gemini-3.5-flash", "hello")
-    provider._request("gemma-4-31b-it", "hello")
+    assert provider.supported_models == ()
+    assert provider.gemma_model == "gemma-4-31b-it"
+    for model in ("gemini-3.5-flash", "attacker-model", "gemma-3-27b-it"):
+        with pytest.raises(ValueError, match="unsupported_google_model"):
+            provider._request(model, "hello")
+        with pytest.raises(ValueError, match="unsupported_google_model"):
+            list(provider._stream_request(model, "hello"))
+    assert calls == []
 
-    gemini_config = payloads[0]["generationConfig"]
-    assert "temperature" not in gemini_config
-    assert "topP" not in gemini_config
-    assert "topK" not in gemini_config
-    assert "thinkingConfig" not in gemini_config
-    gemma_config = payloads[1]["generationConfig"]
-    assert gemma_config["temperature"] == 0.2
-    assert gemma_config["thinkingConfig"] == {"thinkingLevel": "minimal"}
+
+def test_explicit_empty_google_allowlist_fails_closed_on_construction_and_update(monkeypatch):
+    calls = []
+    monkeypatch.setattr("translation_providers.request.urlopen", lambda *a, **k: calls.append((a, k)))
+
+    empty_at_construction = GemmaTranslationProvider(
+        google_api_key="test-key",
+        supported_models=(),
+    )
+    assert empty_at_construction.supported_models == ()
+    assert empty_at_construction.available() is False
+    with pytest.raises(ValueError, match="missing_google_api_key"):
+        empty_at_construction.translate("hello")
+    with pytest.raises(ValueError, match="missing_google_api_key"):
+        list(empty_at_construction.translate_stream("hello"))
+
+    empty_after_update = GemmaTranslationProvider(google_api_key="test-key")
+    assert empty_after_update.supported_models == SUPPORTED_GEMMA_MODEL_NAMES
+    empty_after_update.update_config(supported_models=())
+    assert empty_after_update.supported_models == ()
+    assert empty_after_update.available() is False
+    with pytest.raises(ValueError, match="missing_google_api_key"):
+        empty_after_update.translate("hello")
+    with pytest.raises(ValueError, match="missing_google_api_key"):
+        list(empty_after_update.translate_stream("hello"))
+    assert calls == []
 
 
 def test_gemma_multimodal_request_places_image_before_text(monkeypatch):
@@ -703,14 +1147,40 @@ def test_gemma_remote_request_uses_leased_multi_key_and_makes_one_attempt(monkey
     monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
     provider = GemmaTranslationProvider(
         google_api_keys=["secret-a", "secret-b"],
-        gemma_model="gemini-3.5-flash",
+        gemma_model="gemma-4-31b-it",
     )
 
-    provider._request("gemini-3.5-flash", "hello")
+    provider._request("gemma-4-31b-it", "hello")
 
     assert captured == ["secret-a"]
     assert all(item["active"] is False for item in provider._credential_pool.snapshot())
     assert all("secret-" not in repr(item) for item in provider._credential_pool.snapshot())
+
+
+def test_gemma_auth_key_prefix_and_period_reach_header_unchanged(monkeypatch):
+    fake_auth_key = "AQ." + "X" * 50
+    captured = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"candidates": []}'
+
+    def fake_urlopen(req, timeout):
+        captured.append(req.get_header("X-goog-api-key"))
+        return Response()
+
+    monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
+    provider = GemmaTranslationProvider(google_api_key=fake_auth_key)
+    provider._request("gemma-4-31b-it", "test")
+    assert captured == [fake_auth_key]
 
 
 def test_gemma_update_config_migrates_first_key_and_keeps_model_states_independent():
@@ -759,13 +1229,13 @@ def test_gemma_invalid_json_releases_once_without_leaking_body(monkeypatch):
             return b'{"private": "secret-a"'
 
     pool = RuntimeCredentialPool([
-        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-test"},
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-31b-it"},
     ])
     monkeypatch.setattr("translation_providers.request.urlopen", lambda *_args, **_kwargs: Response())
-    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-test", supported_models=("gemma-test",))
+    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-4-31b-it", supported_models=("gemma-4-31b-it",))
 
     with pytest.raises(ValueError, match="invalid_gemma_response") as exc_info:
-        provider._request("gemma-test", "hello")
+        provider._request("gemma-4-31b-it", "hello")
 
     assert "secret-a" not in str(exc_info.value)
     assert pool.snapshot()[0]["active"] is False
@@ -787,13 +1257,13 @@ def test_gemma_oversized_response_is_bounded_and_released(monkeypatch):
             return b"x" * size
 
     pool = RuntimeCredentialPool([
-        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-test"},
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-31b-it"},
     ])
     monkeypatch.setattr("translation_providers.request.urlopen", lambda *_args, **_kwargs: Response())
-    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-test", supported_models=("gemma-test",))
+    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-4-31b-it", supported_models=("gemma-4-31b-it",))
 
     with pytest.raises(ValueError, match="gemma_response_too_large"):
-        provider._request("gemma-test", "hello")
+        provider._request("gemma-4-31b-it", "hello")
 
     assert read_sizes == [4 * 1024 * 1024 + 1]
     assert pool.snapshot()[0]["active"] is False
@@ -826,6 +1296,7 @@ def test_gemma_429_rotates_to_the_other_model_with_the_same_key(monkeypatch):
     provider = GemmaTranslationProvider(
         credential_pool=pool,
         google_api_key="placeholder",
+        auto_switch_enabled=True,
         gemma_model="gemma-4-26b-a4b-it",
         supported_models=("gemma-4-26b-a4b-it", "gemma-4-31b-it"),
     )
@@ -868,6 +1339,7 @@ def test_gemma_explicit_model_availability_failures_rotate(status_code, monkeypa
     provider = GemmaTranslationProvider(
         credential_pool=pool,
         google_api_key="placeholder",
+        auto_switch_enabled=True,
         gemma_model="gemma-4-26b-a4b-it",
         supported_models=("gemma-4-26b-a4b-it", "gemma-4-31b-it"),
     )
@@ -908,6 +1380,7 @@ def test_gemma_stream_explicit_failure_rotates_before_any_output(status_code, mo
     monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
     provider = GemmaTranslationProvider(
         credential_pool=pool,
+        auto_switch_enabled=True,
         gemma_model="gemma-4-26b-a4b-it",
         supported_models=("gemma-4-26b-a4b-it", "gemma-4-31b-it"),
     )
@@ -917,6 +1390,88 @@ def test_gemma_stream_explicit_failure_rotates_before_any_output(status_code, mo
         "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:streamGenerateContent?alt=sse",
         "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-31b-it:streamGenerateContent?alt=sse",
     ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gemma_model_rotation_obeys_auto_switch_config_refresh(streaming, monkeypatch):
+    calls = []
+    failure_response = type("Response", (), {"read": lambda self: b"", "close": lambda self: None})()
+    pool = RuntimeCredentialPool([
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-26b-a4b-it"},
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-31b-it"},
+    ], rate_limit_cooldown=0)
+
+    class SuccessResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"candidates": []}'
+
+        def __iter__(self):
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}\n'
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        if len(calls) in {1, 2, 4}:
+            raise error.HTTPError(req.full_url, 429, "rate limited", {}, failure_response)
+        return SuccessResponse()
+
+    monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
+    provider = GemmaTranslationProvider(
+        credential_pool=pool,
+        gemma_model="gemma-4-26b-a4b-it",
+        supported_models=("gemma-4-26b-a4b-it", "gemma-4-31b-it"),
+    )
+
+    def request_once():
+        if streaming:
+            return list(provider._stream_request("gemma-4-26b-a4b-it", "hello"))
+        return provider._request("gemma-4-26b-a4b-it", "hello")
+
+    with pytest.raises(error.HTTPError):
+        request_once()
+    assert len(calls) == 1
+
+    provider.update_config(auto_switch_enabled=True)
+    assert request_once() == (["ok"] if streaming else {"candidates": []})
+    assert calls[2].endswith("gemma-4-31b-it:streamGenerateContent?alt=sse" if streaming else "gemma-4-31b-it:generateContent")
+
+    provider.update_config(auto_switch_enabled=False)
+    with pytest.raises(error.HTTPError):
+        request_once()
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gemma_model_rotation_with_one_supported_model_stays_single_attempt(streaming, monkeypatch):
+    calls = []
+    failure = error.HTTPError("https://example.invalid", 429, "rate limited", {}, None)
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        raise failure
+
+    monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
+    provider = GemmaTranslationProvider(
+        google_api_key="placeholder",
+        auto_switch_enabled=True,
+        gemma_model="gemma-4-31b-it",
+        supported_models=("gemma-4-31b-it",),
+    )
+
+    with pytest.raises(error.HTTPError) as raised:
+        if streaming:
+            list(provider._stream_request("gemma-4-31b-it", "hello"))
+        else:
+            provider._request("gemma-4-31b-it", "hello")
+
+    assert raised.value is failure
+    assert len(calls) == 1
+    assert "gemma-4-31b-it" in calls[0]
 
 
 def test_gemma_stream_explicit_failure_after_output_does_not_replay(monkeypatch):
@@ -1016,7 +1571,7 @@ def test_gemma_timeout_does_not_replay_against_the_other_model(monkeypatch):
 def test_gemma_remote_transport_failure_is_single_attempt_and_released(monkeypatch, failure, expected_outcome):
     calls = []
     pool = RuntimeCredentialPool([
-        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-test"},
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-31b-it"},
     ])
 
     def fake_urlopen(req, timeout):
@@ -1024,10 +1579,10 @@ def test_gemma_remote_transport_failure_is_single_attempt_and_released(monkeypat
         raise failure
 
     monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
-    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-test", supported_models=("gemma-test",))
+    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-4-31b-it", supported_models=("gemma-4-31b-it",))
 
     with pytest.raises(type(failure)):
-        provider._request("gemma-test", "hello")
+        provider._request("gemma-4-31b-it", "hello")
 
     assert len(calls) == 1
     assert pool.snapshot()[0]["active"] is False
@@ -1048,7 +1603,7 @@ def test_gemma_stream_partial_transport_failure_is_ambiguous_without_replay(monk
 
     calls = []
     pool = RuntimeCredentialPool([
-        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-test"},
+        {"provider": "google", "key_id": "a", "secret": "secret-a", "model": "gemma-4-31b-it"},
     ])
 
     def fake_urlopen(req, timeout):
@@ -1056,7 +1611,7 @@ def test_gemma_stream_partial_transport_failure_is_ambiguous_without_replay(monk
         return Response()
 
     monkeypatch.setattr("translation_providers.request.urlopen", fake_urlopen)
-    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-test", supported_models=("gemma-test",))
+    provider = GemmaTranslationProvider(credential_pool=pool, gemma_model="gemma-4-31b-it", supported_models=("gemma-4-31b-it",))
     stream = provider.translate_stream("hello")
 
     assert next(stream) == "partial"
@@ -1075,9 +1630,8 @@ def test_gemma_stream_uses_configured_target_when_omitted_and_keeps_explicit_tar
 
     provider = GemmaTranslationProvider(
         google_api_key="test-key",
-        gemma_model="gemma-test",
+        gemma_model="gemma-4-31b-it",
         target_lang="en",
-        supported_models=("gemma-test",),
     )
     provider._stream_request = fake_stream
 
@@ -1236,11 +1790,10 @@ def test_interpret_regions_rejects_missing_image_hints_and_empty_regions(provide
         provider.interpret_regions([{"inline_data": {"data": "ignored"}}], [hint], image_width=320, image_height=240)
 
 
-def test_interpret_regions_uses_text_response_for_legacy_non_json_model():
+def test_interpret_regions_uses_text_response_for_allowed_free_model():
     provider = GemmaTranslationProvider(
         google_api_key="test-key",
-        gemma_model="gemma-3-27b-it",
-        supported_models=("gemma-3-27b-it",),
+        gemma_model="gemma-4-26b-a4b-it",
     )
     requests = []
 
@@ -1271,8 +1824,8 @@ def test_interpret_regions_uses_text_response_for_legacy_non_json_model():
         image_height=10,
     )
 
-    assert requests[0][0] == "gemma-3-27b-it"
-    assert requests[0][2]["response_mime_type"] == "text/plain"
+    assert requests[0][0] == "gemma-4-26b-a4b-it"
+    assert requests[0][2]["response_mime_type"] == "application/json"
 
 
 @pytest.mark.parametrize(
@@ -1363,3 +1916,58 @@ def test_local_gemma_stream_emits_only_validated_result():
     provider._llm = llm
 
     assert list(provider.translate_stream('source text')) == ['valid translation']
+
+
+def _structured_gemma_with_call_timestamps(*, auto_switch_enabled):
+    provider = GemmaTranslationProvider(
+        google_api_key="placeholder",
+        gemma_enabled=True,
+        auto_switch_enabled=auto_switch_enabled,
+        gemma_model="gemma-4-26b-a4b-it",
+        supported_models=("gemma-4-26b-a4b-it", "gemma-4-31b-it"),
+    )
+    now = time.monotonic()
+    provider._call_timestamps["gemma-4-26b-a4b-it"] = [
+        now - 1 for _ in range(provider._max_calls_for_model("gemma-4-26b-a4b-it"))
+    ]
+    return provider
+
+
+def test_gemma_structured_text_switches_to_available_model_at_local_limit():
+    provider = _structured_gemma_with_call_timestamps(auto_switch_enabled=True)
+    requests = []
+
+    def fake_request(model, _prompt, **_kwargs):
+        requests.append(model)
+        return {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+
+    provider._request = fake_request
+
+    assert provider.generate_structured_text("return JSON") == '{"ok": true}'
+    assert requests == ["gemma-4-31b-it"]
+
+
+def test_gemma_structured_text_does_not_switch_when_auto_switch_is_disabled():
+    provider = _structured_gemma_with_call_timestamps(auto_switch_enabled=False)
+    requests = []
+    provider._request = lambda model, *_args, **_kwargs: requests.append(model)
+
+    with pytest.raises(GemmaRateLimitError):
+        provider.generate_structured_text("return JSON")
+
+    assert requests == []
+
+
+def test_gemma_structured_text_stops_when_both_models_reach_local_limit():
+    provider = _structured_gemma_with_call_timestamps(auto_switch_enabled=True)
+    now = time.monotonic()
+    provider._call_timestamps["gemma-4-31b-it"] = [
+        now - 1 for _ in range(provider._max_calls_for_model("gemma-4-31b-it"))
+    ]
+    requests = []
+    provider._request = lambda model, *_args, **_kwargs: requests.append(model)
+
+    with pytest.raises(GemmaRateLimitError):
+        provider.generate_structured_text("return JSON")
+
+    assert requests == []

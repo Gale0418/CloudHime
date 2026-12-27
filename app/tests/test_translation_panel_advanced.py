@@ -147,6 +147,20 @@ def test_data_use_guidance_tracks_pending_and_restored_engine(qtbot, language):
     assert panel.lbl_data_use.accessibleDescription()
 
 
+@pytest.mark.parametrize("language", ["zh-TW", "en", "ja"])
+def test_online_gemma_discloses_unpaid_data_review(qtbot, language):
+    controller = DummyController()
+    controller.ui_language = language
+    panel = TranslationSettingsPanel(controller, [("Local", "gemma-3-4b-it-local")])
+    qtbot.addWidget(panel)
+    panel.on_provider_selected("online_gemma")
+
+    note = panel.lbl_data_use.text()
+    assert {"zh-TW": "人工審閱", "en": "people review", "ja": "人による確認"}[language] in note
+    assert panel.lbl_data_use.wordWrap()
+    assert panel.lbl_data_use.accessibleName() == note
+
+
 def test_pending_provider_selection_survives_panel_sync(qtbot):
     controller = DummyController()
     controller.provider_chain = ("google",)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -12,8 +13,6 @@ import cv2
 import numpy as np
 
 from cloudhime_workers import (
-    AUTO_THRESHOLD_MAX,
-    AUTO_THRESHOLD_MIN,
     OCRWorker,
     SCAN_MODE_FULLSCREEN,
 )
@@ -85,19 +84,6 @@ def _normalize_items(items: Any) -> list[dict[str, Any]]:
     return normalized
 
 
-def _fallback_thresholds(threshold: Any) -> list[int]:
-    try:
-        base = int(threshold)
-    except (TypeError, ValueError):
-        base = 100
-    return sorted(
-        {
-            max(AUTO_THRESHOLD_MIN, min(AUTO_THRESHOLD_MAX, base + offset))
-            for offset in (-10, 0, 10)
-        }
-    )
-
-
 def _configure_ocr_only_worker(
     worker: OCRWorker,
     *,
@@ -126,7 +112,11 @@ def _run_fullscreen_ocr(
         ocr_regions = [page_region]
         orientations = [0, 90, 270]
     else:
-        ocr_regions = worker.get_ocr_regions(image, page_region=None)
+        ocr_regions = worker.get_ocr_regions(
+            image,
+            page_region=None,
+            page_already_checked=True,
+        )
         orientations = [0]
 
     threshold, items = worker.run_ocr_with_best_threshold(
@@ -140,26 +130,36 @@ def _run_fullscreen_ocr(
     items = _normalize_items(items)
     tile_triggered = False
 
+    # The product retries a sparse half-page spread before any page tiling.
+    if (
+        callable(getattr(worker, "_is_sparse_wide_page_crop", None))
+        and callable(getattr(worker, "_retry_sparse_wide_page_ocr", None))
+        and worker._is_sparse_wide_page_crop(image, page_region, items)
+    ):
+        threshold, items = worker._retry_sparse_wide_page_ocr(
+            image, 0, 0, threshold, items
+        )
+        items = _normalize_items(items)
+
+    elif 2 <= len(items) <= 3:
+        supplement = getattr(worker, "_supplement_wide_page_ocr", None)
+        if callable(supplement):
+            threshold, items = supplement(image, 0, 0, page_region, threshold, items)
+            items = _normalize_items(items)
+
     # Keep the product's sparse-page fallback: only a detected manga page
     # with at most one OCR item enters the formal 2x3 tile retry.
     if page_region and len(items) <= 1:
-        tile_regions = worker.split_region_into_tiles(
-            page_region,
-            cols=2,
-            rows=3,
-            overlap=0.10,
+        tile_triggered, threshold, items = worker._retry_manga_page_with_tiles(
+            image,
+            0,
+            0,
+            tuple(page_region),
+            threshold,
+            items,
+            orientations,
         )
-        if tile_regions:
-            tile_triggered = True
-            threshold, items = worker.run_ocr_with_best_threshold(
-                image,
-                0,
-                0,
-                tile_regions,
-                _fallback_thresholds(threshold),
-                orientations,
-            )
-            items = _normalize_items(items)
+        items = _normalize_items(items)
 
     grid_recovery_triggered = False
     grid_recovery_accepted = False
@@ -185,9 +185,20 @@ def _run_fullscreen_ocr(
             except Exception:
                 pass
 
-    # Mirror the existing fullscreen multi-region retry without invoking any
-    # translation or visual-model path.
-    if not page_region and len(ocr_regions) > 1 and len(items) <= 1:
+    # Mirror the existing fullscreen sparse retry without invoking any
+    # translation or visual-model path. A single empty partial crop also needs
+    # a full-frame retry; a full-frame crop or any existing text does not.
+    single_empty_partial_region = (
+        page_region is None
+        and len(ocr_regions) == 1
+        and not items
+        and _is_partial_region(ocr_regions[0], image)
+    )
+    retry_sparse_regions = (
+        (not page_region and len(ocr_regions) > 1 and len(items) <= 1)
+        or single_empty_partial_region
+    )
+    if retry_sparse_regions:
         threshold, items = worker.run_ocr_with_best_threshold(
             image,
             0,
@@ -195,7 +206,6 @@ def _run_fullscreen_ocr(
             [(0, 0, image.shape[1], image.shape[0])],
         )
         items = _normalize_items(items)
-
     if page_region and len(items) >= 2:
         refine = getattr(worker, "refine_manga_ocr_items", None)
         if callable(refine):
@@ -212,6 +222,29 @@ def _run_fullscreen_ocr(
         "grid_recovery_triggered": grid_recovery_triggered,
         "grid_recovery_accepted": grid_recovery_accepted,
     }
+
+
+def _is_partial_region(region: Any, image: Any) -> bool:
+    """Return true only when a valid region fails to cover the full image."""
+    try:
+        x, y, width, height = (float(value) for value in region)
+        image_height, image_width = image.shape[:2]
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if (
+        not all(math.isfinite(value) for value in (x, y, width, height))
+        or width <= 0
+        or height <= 0
+        or image_width <= 0
+        or image_height <= 0
+    ):
+        return False
+    return not (
+        x <= 0
+        and y <= 0
+        and x + width >= image_width
+        and y + height >= image_height
+    )
 
 
 def _empty_image_result(image_path: Path, elapsed_ms: float, error: str) -> dict[str, Any]:

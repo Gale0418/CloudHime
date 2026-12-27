@@ -39,27 +39,33 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         "gemini-3.6-flash", "Gemini 3.6 Flash", "gemini", "remote",
-        True, True, True, False, "stable", 30, "gemini-3.6-flash",
+        True, True, False, False, "stable", 30, "gemini-3.6-flash",
     ),
     ModelSpec(
         "gemini-3.5-flash", "Gemini 3.5 Flash", "gemini", "remote",
-        True, True, True, False, "stable", 30, "gemini-3.5-flash",
+        True, True, False, False, "stable", 30, "gemini-3.5-flash",
     ),
     ModelSpec(
         "gemini-2.5-pro", "Gemini 2.5 Pro", "gemini", "remote",
-        True, True, True, True, "stable", 60, "gemini-2.5-pro",
+        True, True, False, True, "stable", 60, "gemini-2.5-pro",
     ),
     ModelSpec(
         "gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "gemini", "remote",
-        True, True, True, False, "stable", 30, "gemini-3.1-flash-lite",
+        True, True, False, False, "stable", 30, "gemini-3.1-flash-lite",
     ),
 )
 
 MODEL_BY_ID = {spec.model_id: spec for spec in MODEL_CATALOG}
+GOOGLE_FREE_MODEL_IDS = (
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+)
 REMOTE_TRANSLATION_MODEL_IDS = tuple(
     spec.model_id
     for spec in MODEL_CATALOG
-    if spec.locality == "remote" and spec.lifecycle != "legacy"
+    if spec.model_id in GOOGLE_FREE_MODEL_IDS
+    and spec.locality == "remote"
+    and spec.lifecycle != "legacy"
 )
 LOCAL_MODEL_IDS = frozenset(
     spec.model_id for spec in MODEL_CATALOG if spec.locality == "local"
