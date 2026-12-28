@@ -11,7 +11,7 @@
 
 ## 開始使用
 
-GitHub 提供原始碼，沒有官方 EXE。想直接安裝，可查看 [Microsoft Store 付費版的供應狀態](https://apps.microsoft.com/detail/9NH4B9GQ86FL)。
+GitHub 提供原始碼，沒有官方 EXE。官方付費套件的供應狀態請見 [Microsoft Store](https://apps.microsoft.com/detail/9NH4B9GQ86FL)。
 
 1. 下載並解壓縮[原始碼](https://github.com/Gale0418/CloudHime/archive/refs/heads/main.zip)，確認 Windows 的 `python` 指令可用，建議使用 Python 3.10 x64。
 2. 雙擊 `app\install.bat` 安裝相依套件。完成後回到最外層，雙擊 `run.bat`。
@@ -23,4 +23,4 @@ Google 翻譯免金鑰，會連網傳送文字。線上 AI 可能傳送截圖並
 
 ## 授權
 
-新版採原始碼可檢視授權（Source Available）。個人可免費建置、修改及非商業自用。含新版受限內容的程式若要另行散布或商用，須先取得許可。[舊版](https://github.com/Gale0418/CloudHime/tree/7e35292cc3721866d609c5b9b9d18013563655b9)已有的 Apache 2.0 權利與第三方授權仍有效。詳見 [LICENSE](LICENSE) 和[第三方聲明](app/THIRD_PARTY_NOTICES.md)。
+[個人使用授權](LICENSE)適用於新版有權授權的新增與修改內容。個人可免費建置、修改及非商業自用。含新版受限內容的程式若要另行散布或商用，須先取得許可。[舊版](https://github.com/Gale0418/CloudHime/tree/7e35292cc3721866d609c5b9b9d18013563655b9)已有的 Apache 2.0 權利與第三方授權仍有效。[第三方元件與模型](app/THIRD_PARTY_NOTICES.md)各自適用原有條款。
