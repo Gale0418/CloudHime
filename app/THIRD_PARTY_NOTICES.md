@@ -5,7 +5,7 @@ CloudHime's full MSIX includes the pinned Gemma model and projector, with their 
 ## Qt / Qt for Python
 
 CloudHime uses PySide6 and Shiboken 6.10.1, with dynamically linked Qt 6.10.1
-libraries. Their license terms are separate from CloudHime's Apache 2.0 license.
+libraries. Their license terms are separate from the CloudHime terms in LICENSE.
 The GNU LGPL v3 and incorporated GNU GPL v3 texts are preserved verbatim in
 `packaging/third-party-licenses/qt-6.10.1/`; `sources.json` records their pinned
 upstream URLs and SHA-256 digests. The wheel's `LicenseRef-Qt-Commercial.txt`

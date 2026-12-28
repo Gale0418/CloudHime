@@ -264,7 +264,7 @@ def test_close_waits_for_cancelled_knowledge_worker_past_old_timeout(qtbot, monk
     def blocked_research(cancel_event):
         cancellation.append(cancel_event)
         entered.set()
-        release.wait()
+        assert release.wait(timeout=15), "research worker was not released"
         return _knowledge_draft()
 
     def unexpected_extraction(*_args):
@@ -278,31 +278,31 @@ def test_close_waits_for_cancelled_knowledge_worker_past_old_timeout(qtbot, monk
     )
     controller.knowledge_build_worker = worker
     job_id = worker.start()
-    assert entered.wait(2.0)
-
-    ticks = []
-    heartbeat = QTimer(controller)
-    heartbeat.setInterval(10)
-    heartbeat.timeout.connect(lambda: ticks.append(time.monotonic()))
-    heartbeat.start()
-
-    controller.close_app()
-    assert controller._shutdown_pending
-    assert controller.lbl_status.text() == controller._tr("controller.status.shutting_down")
-    assert not getattr(controller, "_close_app_finished", False)
-    assert worker.is_running()  # Research remains blocked until released.
-    assert cancellation[0].is_set()
-    constructor_calls = []
-
-    def unexpected_service_constructor(**_kwargs):
-        constructor_calls.append(True)
-        raise AssertionError("shutdown must reject new knowledge builds")
-
-    monkeypatch.setattr("cloudhime_ui.KnowledgeResearchService", unexpected_service_constructor)
-    assert not controller.start_knowledge_research("must not start")
-    assert constructor_calls == []
-
     try:
+        assert entered.wait(2.0)
+
+        ticks = []
+        heartbeat = QTimer(controller)
+        heartbeat.setInterval(10)
+        heartbeat.timeout.connect(lambda: ticks.append(time.monotonic()))
+        heartbeat.start()
+
+        controller.close_app()
+        assert controller._shutdown_pending
+        assert controller.lbl_status.text() == controller._tr("controller.status.shutting_down")
+        assert not getattr(controller, "_close_app_finished", False)
+        assert worker.is_running()  # Research remains blocked until released.
+        assert cancellation[0].is_set()
+        constructor_calls = []
+
+        def unexpected_service_constructor(**_kwargs):
+            constructor_calls.append(True)
+            raise AssertionError("shutdown must reject new knowledge builds")
+
+        monkeypatch.setattr("cloudhime_ui.KnowledgeResearchService", unexpected_service_constructor)
+        assert not controller.start_knowledge_research("must not start")
+        assert constructor_calls == []
+
         # The previous 2s timeout let cleanup finish while this real worker
         # was still executing its research callback.
         qtbot.wait(2200)

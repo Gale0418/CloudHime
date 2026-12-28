@@ -1,3 +1,33 @@
+CloudHime Personal Use License 1.0 (Source Available)
+
+Scope
+This license applies only to original CloudHime additions and modifications
+that the maintainer has authority to license, starting with the commit that
+introduces this license. The Apache-2.0 baseline is commit
+7e35292cc3721866d609c5b9b9d18013563655b9 of https://github.com/Gale0418/CloudHime.
+Material already offered under Apache-2.0 remains available under that license,
+including for commercial use and redistribution subject to its terms.
+Separately licensed files, third-party contributions, libraries, fonts and
+models retain their own terms. No prior grant is revoked or narrowed.
+
+Permissions
+Anyone may inspect the source. Individuals may copy, build, run, and modify
+covered material privately for their own noncommercial use, free of charge,
+provided they keep the license and attribution notices with their copies.
+Viewing and forking under GitHub's terms remain permitted.
+Other uses of covered material, including commercial use, hosting it as a
+service for others, or redistributing source or binaries (free or paid,
+modified or unchanged), require separate written permission from the
+applicable rights holders. Contact Gale0418 via the project repository.
+
+These terms do not limit statutory rights, rights under other applicable
+licenses (including LGPL library replacement and debugging rights), or
+separate rights granted with an authorized commercial distribution.
+No trademark rights are granted. To the extent permitted by law, covered
+material is provided as is, without warranty or liability for damages.
+
+Apache License for the baseline material follows.
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/

@@ -128,7 +128,23 @@ def test_paint_layout_uses_supplied_layout(font):
     layout = layout_vertical_text("縦書き", font, 100, 120)
     image = QImage(120, 140, QImage.Format.Format_ARGB32)
     image.fill(QColor("white"))
-    painter = QPainter(image)
-    paint_layout(painter, QRectF(10, 10, 100, 120), layout, font, QColor("black"))
-    painter.end()
-    assert not image.isNull()
+
+    drawn = []
+
+    class RecordingPainter(QPainter):
+        def drawText(self, *args):
+            drawn.append(args[-1])
+            return super().drawText(*args)
+
+    painter = RecordingPainter(image)
+    try:
+        paint_layout(painter, QRectF(10, 10, 100, 120), layout, font, QColor("black"))
+    finally:
+        painter.end()
+    assert drawn
+    assert drawn == [run.draw_text or run.text for run in layout.runs]
+    assert all(
+        10 <= x < 110 and 10 <= y < 130
+        for y in range(image.height()) for x in range(image.width())
+        if image.pixelColor(x, y) != QColor("white")
+    )

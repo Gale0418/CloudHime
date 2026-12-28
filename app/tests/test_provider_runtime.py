@@ -53,8 +53,9 @@ def test_runtime_secret_is_available_to_lease_but_never_repr_snapshot_or_error()
 
     lease = pool.acquire("google", "gemini-test")
     assert lease.secret in {"secret-a", "secret-b"}
-    assert "secret-a" not in repr(lease)
-    assert "secret-b" not in repr(pool)
+    for representation in (repr(lease), repr(pool)):
+        assert "secret-a" not in representation
+        assert "secret-b" not in representation
     assert all("secret" not in repr(item) for item in pool.snapshot())
 
     lease.release()

@@ -91,6 +91,7 @@ def test_loader_does_not_search_current_directory(tmp_path, monkeypatch):
     source = tmp_path / "trusted"
     source.mkdir()
     monkeypatch.setattr(native, "__file__", str(source / "native_frame_metrics.py"))
+    monkeypatch.setattr(native.sys, "platform", "linux")
     monkeypatch.chdir(tmp_path)
     (tmp_path / "libcloudhime_native.so").write_bytes(b"not executable")
     monkeypatch.setattr(native.ctypes, "CDLL", lambda *a, **k: pytest.fail("untrusted load"))

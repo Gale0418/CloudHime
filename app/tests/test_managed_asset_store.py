@@ -167,6 +167,14 @@ def test_bad_hash_is_rejected_without_promoting():
         assert destination.read_bytes() == b"old-promoted-file"
         assert part.exists()
         assert not store.verify_managed_asset(destination, spec)
+
+        def retry(req):
+            assert not req.has_header("Range")
+            return Response(payload, 200)
+
+        store.download_managed_asset(spec, destination, opener=retry)
+        assert destination.read_bytes() == payload
+        assert not part.exists()
     finally:
         _clean(destination.parent)
 

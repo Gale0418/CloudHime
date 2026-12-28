@@ -972,8 +972,8 @@ def test_remote_provider_rejects_gemini_and_keeps_free_gemma_sampling_policy(mon
         def __exit__(self, *_args):
             return False
 
-        def read(self):
-            return b'{"candidates": []}'
+        def read(self, size):
+            return b'{"candidates": []}'[:size]
 
     def fake_urlopen(req, timeout):
         payloads.append(json.loads(req.data.decode("utf-8")))
@@ -1047,8 +1047,8 @@ def test_gemma_multimodal_request_places_image_before_text(monkeypatch):
         def __exit__(self, *_args):
             return False
 
-        def read(self):
-            return b'{"candidates": []}'
+        def read(self, size):
+            return b'{"candidates": []}'[:size]
 
     def fake_urlopen(req, timeout):
         payloads.append(json.loads(req.data.decode("utf-8")))
@@ -1137,8 +1137,8 @@ def test_gemma_remote_request_uses_leased_multi_key_and_makes_one_attempt(monkey
         def __exit__(self, *_args):
             return False
 
-        def read(self):
-            return b'{"candidates": []}'
+        def read(self, size):
+            return b'{"candidates": []}'[:size]
 
     def fake_urlopen(req, timeout):
         captured.append(req.get_header("X-goog-api-key"))
@@ -1170,8 +1170,8 @@ def test_gemma_auth_key_prefix_and_period_reach_header_unchanged(monkeypatch):
         def __exit__(self, *_args):
             return False
 
-        def read(self):
-            return b'{"candidates": []}'
+        def read(self, size):
+            return b'{"candidates": []}'[:size]
 
     def fake_urlopen(req, timeout):
         captured.append(req.get_header("X-goog-api-key"))
@@ -1408,8 +1408,8 @@ def test_gemma_model_rotation_obeys_auto_switch_config_refresh(streaming, monkey
         def __exit__(self, *_args):
             return False
 
-        def read(self):
-            return b'{"candidates": []}'
+        def read(self, size):
+            return b'{"candidates": []}'[:size]
 
         def __iter__(self):
             yield b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}\n'

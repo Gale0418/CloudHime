@@ -34,3 +34,15 @@ def test_license_resources_are_bundled_without_newline_conversion():
     attributes = (ROOT.parent / '.gitattributes').read_text(encoding='utf-8')
     assert '/app/packaging/third-party-licenses/**/*.txt -text' in attributes
     assert '/app/packaging/third-party-licenses/**/LICENSE* -text' in attributes
+
+
+def test_bundled_terms_match_repository_and_preserve_apache_baseline():
+    public = (ROOT.parent / 'LICENSE').read_text(encoding='utf-8')
+    terms, reference = public.rsplit('\n\n', 1)
+    assert 'app/LICENSE' in reference
+    bundled = (ROOT / 'LICENSE').read_bytes()
+    prefix, marker, baseline = bundled.partition(b'Apache License for the baseline material follows.\r\n\r\n')
+    assert marker
+    assert prefix.decode('utf-8').replace('\r\n', '\n').rstrip() == terms
+    # Original app/LICENSE at 7e35292, including CRLF.
+    assert hashlib.sha256(baseline).hexdigest() == '1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6'

@@ -10,3 +10,4 @@
 /app/packaging/third-party-licenses/**/LICENSE* -text -whitespace
 /app/packaging/third-party-licenses/qt-source-notices/** -text -whitespace
 /app/packaging/third-party-licenses/primp-native-notices/** -text -whitespace
+/app/LICENSE -text whitespace=cr-at-eol

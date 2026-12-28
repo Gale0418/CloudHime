@@ -303,7 +303,12 @@ def test_preflight_rejects_wrong_model_hash_even_if_asset_verifier_is_mocked(mon
     monkeypatch.setattr(benchmark, "validate_benchmark_lock", lambda *_: {"ok": True})
     monkeypatch.setattr(benchmark, "resolve_preferred_vision_assets", lambda _: assets)
     monkeypatch.setattr(benchmark, "verify_asset", lambda *_: None)
-    monkeypatch.setattr(benchmark, "_sha256_file", lambda path: "wrong" if path == assets.model_path else "a" * 64)
+    hashes = {
+        assets.server_path: benchmark.ASSET_SHA256["server_path"] or "a" * 64,
+        assets.model_path: "wrong",
+        assets.projector_path: benchmark.ASSET_SHA256["projector_path"],
+    }
+    monkeypatch.setattr(benchmark, "_sha256_file", hashes.__getitem__)
 
     with pytest.raises(ValueError, match="model_path sha256 mismatch"):
         benchmark.preflight(manifest_path)

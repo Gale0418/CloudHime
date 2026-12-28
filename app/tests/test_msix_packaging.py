@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import os
 import json
 from pathlib import Path
@@ -817,8 +818,7 @@ def test_real_release_dist_preflight_when_available():
         )
     assert result.returncode == 0, result.stdout + result.stderr
 def test_real_release_preflight_has_bounded_subprocess_timeout():
-    root = Path(__file__).resolve().parents[1]
-    source = (root / "tests" / "test_msix_packaging.py").read_text(encoding="utf-8")
+    source = inspect.getsource(test_real_release_dist_preflight_when_available)
 
     assert "CLOUDHIME_REAL_DIST_PREFLIGHT_TIMEOUT_SECONDS" in source
     assert "subprocess.TimeoutExpired" in source

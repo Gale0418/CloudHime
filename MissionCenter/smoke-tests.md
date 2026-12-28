@@ -33,6 +33,7 @@
 
 | 日期 | 對應任務 ID | 測試名稱 | 測試方式 | 預期結果 | 實際結果 | 通過 / 失敗 | 類型 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-28 | CH-T55 | 首頁、個人使用授權與歷史程式碼審查 | 從 Git index 逐一核對四份文件相對連結、比對 7e35292 的 app/LICENSE 原始位元組，在 app 執行 python -m pytest -q tests/test_bundled_license_texts.py tests/test_dependency_licenses.py tests/test_release_packaging.py 及受影響測試，Qt 分檔 offscreen | 連結與舊授權完整，測試能攔截錯誤，關閉時執行緒收妥 | Python 3.10 授權封裝 52 通過、1 缺 PyInstaller 略過，審查相關 388 通過、3 條件略過。關閉測試初次 296 ms 超過 100 ms，未改門檻，隔離複驗 8/8。CodeRabbit 150+107 檔共 13 項，9 項補測，4 項已有目錄順序、外部圖庫規則或共用 Qt 收尾保護，19 檔複審 0 項。未驗收新版商店包。 | Pass | Regression |
 | 2026-10-23 | CH-E12 | 全面來源與本機成品驗收 | CI清單隔離測試及受影響重驗、Qt事件／render、固定來源新EXE真實host smoke | 所有已確認缺陷修完、字幕旅程與資源界限通過 | 1972案對帳1965pass／1舊dist fail／6skip；新包full preflight、import、OCR2行、CPU Vision1/1、GUI20秒通過。評論另列正式紀錄，不當smoke。詳見reviews/2026-10-23-full-audit.md | Pass | audit, qt, frozen, evidence |
 | 2026-10-23 | CH-T118 | 全面來源與本機成品驗收 | CI清單隔離測試及受影響重驗、Qt事件／render、固定來源新EXE真實host smoke | 所有已確認缺陷修完、字幕旅程與資源界限通過 | 1972案對帳1965pass／1舊dist fail／6skip；新包full preflight、import、OCR2行、CPU Vision1/1、GUI20秒通過。評論另列正式紀錄，不當smoke。詳見reviews/2026-10-23-full-audit.md | Pass | audit, qt, frozen, evidence |
 | 2026-10-23 | CH-T119 | 全面來源與本機成品驗收 | CI清單隔離測試及受影響重驗、Qt事件／render、固定來源新EXE真實host smoke | 所有已確認缺陷修完、字幕旅程與資源界限通過 | 1972案對帳1965pass／1舊dist fail／6skip；新包full preflight、import、OCR2行、CPU Vision1/1、GUI20秒通過。評論另列正式紀錄，不當smoke。詳見reviews/2026-10-23-full-audit.md | Pass | audit, qt, frozen, evidence |

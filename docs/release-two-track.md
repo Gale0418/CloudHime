@@ -1,14 +1,14 @@
 # CloudHime 雙軌發行手冊
 
-GitHub 免費提供完整原始碼，不提供官方 EXE、runtime 或模型二進位；Microsoft Store 規劃提供付費的完整 EXE、runtime 與模型 MSIX。原始碼依 [`LICENSE`](../app/LICENSE) 的 Apache License 2.0 發行，任何人都可依該授權合法免費或收費再散布原始碼及衍生作品，並須遵守其中條件；第三方元件與模型仍受各自授權或使用條款約束。詳見 [`NOTICE`](../app/NOTICE)、[`AUTHORS.md`](../app/AUTHORS.md)、[`BRANDING.md`](../app/BRANDING.md) 與 [`THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md)。
+GitHub 提供原始碼，Microsoft Store 規劃提供付費 MSIX。新版新增的自有內容適用[個人使用授權](../LICENSE)，可供個人非商業自用與修改。另行商用或再散布含受限內容的版本須取得書面許可。舊版 Apache 2.0 與第三方權利不變，詳見[隨附授權](../app/LICENSE)與[第三方聲明](../app/THIRD_PARTY_NOTICES.md)。
 
 售價已定案為 NT$249 一次買斷；自正式公開可購買日起的前 30 天，以 NT$199 首發。目前 [Microsoft Store 頁面](https://apps.microsoft.com/detail/9NH4B9GQ86FL)仍是私人預覽，尚未正式公開可購買；因此尚未開始收費，首發 30 天也尚未起算。實際價格與供應狀態以 Store 頁面為準。原始碼可於 [GitHub 專案](https://github.com/Gale0418/CloudHime)取得。
 
-Microsoft Store 付費套件不包含第三方雲端服務的 API 費用；使用者須自行提供金鑰並依服務供應者的費率及條款付費。Gemma 模型與其他第三方元件各自適用其授權或使用條款，CloudHime 原始碼的 Apache License 2.0 不會取代或擴張那些條款。
+Microsoft Store 付費套件不包含第三方雲端服務的 API 費用；使用者須自行提供金鑰並依服務供應者的費率及條款付費。Gemma 模型與其他第三方元件各自適用其授權或使用條款，CloudHime 專案授權 不會取代或擴張那些條款。
 
 本手冊說明 MSIX 本機開發驗證與 Microsoft Store 發行的界線。開發憑證只供本機 sideload；Store 上傳包使用 Partner Center 指定的 identity，由 Microsoft Store 簽署後發行。兩條流程共用凍結版建置及 payload 驗證，但簽章、信任與發行結果不能互相代替。
 
-本文件與 `app/NOTICE` 僅提供發行及署名資訊，不修改 `app/LICENSE` 條款。Apache 2.0 第 4 節說明 NOTICE 僅供告知，且不得被解讀為修改授權；第 6 節不授予商標權。這些聲明不限制 Apache 2.0 所授予的合法免費或付費再散布權利。
+發行前請核對包內 LICENSE 與 NOTICE。Submission 3 的 store-copy-gemini-draft.json 與 store-third-party-terms.json 記錄舊版草稿，不能直接沿用於新版。須同步更新各語言的授權範圍、第三方連結與購買者使用條款，再送審。
 
 以下命令請在同一個 PowerShell 工作階段中，從 repository root 先進入 `app/`，再依序執行本手冊後續步驟：
 
