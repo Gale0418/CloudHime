@@ -11,7 +11,7 @@
 
 ## 開始使用
 
-**CloudHime 本體免費，無須訂閱。** [Microsoft Store 版](https://apps.microsoft.com/detail/9NH4B9GQ86FL)包含執行環境與本機 Gemma 模型，安裝和更新都由商店處理。公開版正在準備中，目前僅供私人預覽。
+**CloudHime 本體免費，無須訂閱。** 0.1.3.0 公開版已送交微軟審核，通過後可從 [Microsoft Store](https://apps.microsoft.com/detail/9NH4B9GQ86FL) 免費安裝。商店版包含執行環境與本機 Gemma 模型，更新由商店處理。
 
 GitHub 提供原始碼，沒有官方 EXE。想自行執行，請依下列步驟安裝。
 

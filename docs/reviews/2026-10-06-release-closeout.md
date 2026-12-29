@@ -1,5 +1,7 @@
 # 2026-10-06 發行候選與剩餘門檻
 
+> **歷史紀錄**　本文的價格與發行安排已失效。自 2026-12-29 起，CloudHime 本體免費，無須訂閱。詳見[現行發行手冊](../release-two-track.md)。
+
 本輪產品來源為 `8792e8ac2b5dc385ffc6701afea755f4dcf377c7`。main `20f7226` 的 source-only 政策修改僅影響文件、CI、批次發行流程與測試，未變動此候選編入的產品內容；候選沒有改標為後續來源。差異清單與綁定見 `output/release-20261006/policy-payload-equivalence.json`。
 
 已通過 457 個影響範圍來源測試、19 檔 CodeRabbit 零 issues；政策切片另外 74 passed、19 deselected，以低風險發行步驟刪除記錄審查 skip。不是全專案測試，也沒有以政策測試取代正式發行驗收。

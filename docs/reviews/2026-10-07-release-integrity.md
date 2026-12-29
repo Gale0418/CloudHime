@@ -1,5 +1,7 @@
 # 2026-10-07 發行補件與環境完整性
 
+> **歷史紀錄**　本文的價格與發行安排已失效。自 2026-12-29 起，CloudHime 本體免費，無須訂閱。詳見[現行發行手冊](../release-two-track.md)。
+
 CH-T55 維持 Review；CH-T56 尚未完成。主人已驗收來源版的 Luna、Gemma、設定與精簡介面；來源驗收不能替代最終 EXE／MSIX、WACK 或 Microsoft Store 認證。
 
 ## 授權與來源補件

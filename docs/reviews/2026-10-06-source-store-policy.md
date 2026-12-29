@@ -1,4 +1,6 @@
-# GitHub 原始碼／Store 付費全包政策
+# 2026-10-06　GitHub 與 Microsoft Store 發行政策紀錄
+
+> **歷史紀錄**　本文的價格與發行安排已失效。自 2026-12-29 起，CloudHime 本體免費，無須訂閱。詳見[現行發行手冊](../release-two-track.md)。
 
 主人在 2026-10-06 明確指定：GitHub 免費提供原始碼，不提供 EXE；Microsoft Store 收費並提供完整 EXE 與離線模型包。售價尚待主人決定，Store 私人免費草稿不能當作付費發行已完成。
 

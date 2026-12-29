@@ -1,5 +1,7 @@
 # 2026-10-20 商店上架收尾 checkpoint
 
+> **歷史紀錄**　本文的價格與發行安排已失效。自 2026-12-29 起，CloudHime 本體免費，無須訂閱。詳見[現行發行手冊](../release-two-track.md)。
+
 ## Summary
 
 CH-T55 維持 Review／Smoke NO／Review NO，CH-T56 維持 Backlog。此輪完成來源 CI 與商店草稿對帳、客服補件紀錄及剩餘驗收整理；不是正式發行結案。
