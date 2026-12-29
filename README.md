@@ -11,7 +11,9 @@
 
 ## 開始使用
 
-GitHub 提供原始碼，沒有官方 EXE。官方付費套件的供應狀態請見 [Microsoft Store](https://apps.microsoft.com/detail/9NH4B9GQ86FL)。
+**CloudHime 本體免費，無須訂閱。** [Microsoft Store 版](https://apps.microsoft.com/detail/9NH4B9GQ86FL)包含執行環境與本機 Gemma 模型，安裝和更新都由商店處理。公開版正在準備中，目前僅供私人預覽。
+
+GitHub 提供原始碼，沒有官方 EXE。想自行執行，請依下列步驟安裝。
 
 1. 下載並解壓縮[原始碼](https://github.com/Gale0418/CloudHime/archive/refs/heads/main.zip)，確認 Windows 的 `python` 指令可用，建議使用 Python 3.10 x64。
 2. 雙擊 `app\install.bat` 安裝相依套件。完成後回到最外層，雙擊 `run.bat`。

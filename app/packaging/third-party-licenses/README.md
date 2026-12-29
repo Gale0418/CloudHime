@@ -7,7 +7,7 @@
 第三方告知、對應原始碼與替換／重新連結後執行方式；CUDA 等元件也需核對其實際版本與條款。
 生產依賴的 wheel 授權檔應依 installation report 收集，不能靠開發環境的套件列表推測。
 
-本資料夾不修改專案根目錄的 Apache 2.0 `LICENSE`，也不將第三方元件改授權為 Apache 2.0。
+CloudHime 自有內容的授權範圍見 `LICENSE`。CloudHime Personal Use License 1.0 僅適用於符合條件的新增與修改。先前依 Apache License 2.0 提供的內容仍沿用原條款，第三方元件各自的授權不變。
 
 ## 收集生產 wheel 的授權證據
 

@@ -9,5 +9,8 @@ Apache rights, including free and paid redistribution of that material,
 are unchanged. The new terms cover only eligible additions and modifications.
 
 Third-party components, fonts, runtimes, and models remain subject to their
-own licenses and terms. See THIRD_PARTY_NOTICES.md, assets/fonts/OFL.txt,
-packaging/model-licenses/, and the applicable upstream notices for details.
+own licenses and terms. In the source tree, see app/THIRD_PARTY_NOTICES.md,
+app/assets/fonts/OFL.txt, app/packaging/model-licenses/ and
+app/packaging/third-party-licenses/. In the full MSIX, see
+_internal/THIRD_PARTY_NOTICES.md, _internal/assets/fonts/OFL.txt,
+_internal/models/ and _internal/third-party-licenses/.

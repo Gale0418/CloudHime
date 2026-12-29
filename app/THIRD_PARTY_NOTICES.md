@@ -2,12 +2,19 @@
 
 CloudHime's full MSIX includes the pinned Gemma model and projector, with their terms and notices in `_internal/models`. A locally built lightweight dist excludes these weights and can download them to the user's local application-data directory after the local feature is enabled. GitHub provides source code, not official binary ZIPs. CloudHime does not require or communicate with Ollama.
 
+Package paths below are relative to the directory containing `CloudHime.exe`.
+The source directories `app/packaging/third-party-licenses/`, `app/assets/fonts/`
+and `app/packaging/model-licenses/` supply files under
+`_internal/third-party-licenses/`, `_internal/assets/fonts/` and
+`_internal/models/`, respectively. The bundled CloudHime terms are in
+`_internal/LICENSE` and `_internal/NOTICE`.
+
 ## Qt / Qt for Python
 
 CloudHime uses PySide6 and Shiboken 6.10.1, with dynamically linked Qt 6.10.1
 libraries. Their license terms are separate from the CloudHime terms in LICENSE.
 The GNU LGPL v3 and incorporated GNU GPL v3 texts are preserved verbatim in
-`packaging/third-party-licenses/qt-6.10.1/`; `sources.json` records their pinned
+`_internal/third-party-licenses/qt-6.10.1/`; `sources.json` records their pinned
 upstream URLs and SHA-256 digests. The wheel's `LicenseRef-Qt-Commercial.txt`
 alone does not establish a commercial Qt license or satisfy the LGPL path.
 
@@ -59,7 +66,7 @@ the applicable upstream attribution.
 - Project: https://github.com/ButTaiwan/gensen-font
 - Pinned source commit: `d347d3fffcb45e08857052433a0b432ed4f7ace8`
 - Bundled files: `GenSenRounded2TW-R.otf` and `GenSenRounded2JP-R.otf`
-- License: SIL Open Font License 1.1; the full license is bundled at `assets/fonts/OFL.txt`.
+- License: SIL Open Font License 1.1; the full license is bundled at `_internal/assets/fonts/OFL.txt`.
 
 The Traditional Chinese and English UI use the TW face; the Japanese UI uses the JP face. These fonts are registered only inside the application and are not installed into Windows.
 
@@ -83,8 +90,8 @@ CloudHime uses the pinned, unmodified model and projector files from the officia
 
 The currently verified runtime is pinned to commit `1d1d9a9ed` (build 9968).
 Its full MIT license, including the ggml authors' copyright line, is preserved at
-`packaging/third-party-licenses/llama-1d1d9a9ed/LICENSE` with a hash and source URL
-in `packaging/third-party-licenses/sources.json`. This license does not cover
+`_internal/third-party-licenses/llama-1d1d9a9ed/LICENSE` with a hash and source URL
+in `_internal/third-party-licenses/sources.json`. This license does not cover
 NVIDIA CUDA or other separately licensed runtime libraries.
 
 The llama.cpp runtime executable and its required libraries are application runtime components. They are bundled with the application package rather than downloaded as executable code after installation.
@@ -113,9 +120,9 @@ The pinned `ddgs==9.14.4` wheel declares these base runtime dependencies; option
 - `idna` — BSD-3-Clause; `socksio` — see its upstream license file
 
 The pinned `primp` 1.3.1 source license is preserved at
-`packaging/third-party-licenses/primp-1.3.1/LICENSE`. The pinned PyWinRT 3.2.1
+`_internal/third-party-licenses/primp-1.3.1/LICENSE`. The pinned PyWinRT 3.2.1
 source license for `winrt-runtime` and its Windows API projection packages is
-preserved at `packaging/third-party-licenses/pywinrt-3.2.1/LICENSE`.
+preserved at `_internal/third-party-licenses/pywinrt-3.2.1/LICENSE`.
 Their source URLs and hashes are recorded in the adjacent `sources.json`.
 These copies supplement wheel metadata that omits the upstream license file;
 embedded native dependencies still require their own attribution inventory.

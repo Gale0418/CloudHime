@@ -1,14 +1,23 @@
 # CloudHime 雙軌發行手冊
 
-GitHub 提供原始碼，Microsoft Store 規劃提供付費 MSIX。新版新增的自有內容適用[個人使用授權](../LICENSE)，可供個人非商業自用與修改。另行商用或再散布含受限內容的版本須取得書面許可。舊版 Apache 2.0 與第三方權利不變，詳見[隨附授權](../app/LICENSE)與[第三方聲明](../app/THIRD_PARTY_NOTICES.md)。
+## 發行策略（2026-12-29）
 
-售價已定案為 NT$249 一次買斷；自正式公開可購買日起的前 30 天，以 NT$199 首發。目前 [Microsoft Store 頁面](https://apps.microsoft.com/detail/9NH4B9GQ86FL)仍是私人預覽，尚未正式公開可購買；因此尚未開始收費，首發 30 天也尚未起算。實際價格與供應狀態以 Store 頁面為準。原始碼可於 [GitHub 專案](https://github.com/Gale0418/CloudHime)取得。
+**CloudHime 本體免費，無須訂閱。** Microsoft Store 使用完整的 x64 MSIX，內含程式、執行環境與本機 Gemma 模型。使用者可透過[原產品頁](https://apps.microsoft.com/detail/9NH4B9GQ86FL)查詢供應狀態。GitHub 提供原始碼，不提供官方 EXE 或模型。
 
-Microsoft Store 付費套件不包含第三方雲端服務的 API 費用；使用者須自行提供金鑰並依服務供應者的費率及條款付費。Gemma 模型與其他第三方元件各自適用其授權或使用條款，CloudHime 專案授權 不會取代或擴張那些條款。
+本次保留小本本、看圖翻譯等現有功能。若選用需要 API 金鑰的第三方服務，請自備金鑰，服務商可能另計費用。免費發行不改變授權範圍。維護者有權授權的新增與修改內容依[個人使用授權](../LICENSE)所列條件使用。已有的 Apache 2.0 權利與第三方授權不變，詳見[隨附授權](../app/LICENSE)和[第三方告知](../app/THIRD_PARTY_NOTICES.md)。
+
+### 公開更新與驗收
+
+0.1.2.0 的私人送審已撤回。0.1.3.0 沿用相同產品與套件身分，設定為認證通過後自動發佈。原私人預覽 0.1.1.0 的使用者可沿用原本的更新路徑。實際上架與否以商店供應狀態為準。
+
+1. 在 [Pricing and availability](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/schedule-pricing-changes) 將本體定為 `Free`。檢查各市場的覆寫、促銷及未來調價，儲存後重開確認。
+2. 依 [Microsoft 受眾規則](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/visibility-options) 核對 `Public audience`、可搜尋、供應市場與起訖時間。以公開受眾送出後，後續提交不能改回私人受眾。
+3. 核對 `zh-tw`、`zh-hant-tw`、`en-us`、`ja-jp` 四份[商店文案](store-copy-gemini-draft.json)和[附加授權條款](store-third-party-terms.json)。逐一檢查本體免費、外部 API 費用、版本、螢幕擷取畫面和[隱私政策](PRIVACY.md)。包內 LICENSE、NOTICE 與 [Qt 函式庫替換指引](../app/packaging/third-party-licenses/QT-LIBRARY-REPLACEMENT.md)須與該版內容一致。
+4. 核對新舊套件的身分、最低 Windows 版本與裝置覆蓋。草稿只保留本次通過驗收的完整 x64 包，設定通過認證即發佈，避免停止供應整個產品。
+
+## 建置與驗證
 
 本手冊說明 MSIX 本機開發驗證與 Microsoft Store 發行的界線。開發憑證只供本機 sideload；Store 上傳包使用 Partner Center 指定的 identity，由 Microsoft Store 簽署後發行。兩條流程共用凍結版建置及 payload 驗證，但簽章、信任與發行結果不能互相代替。
-
-發行前請核對包內 LICENSE 與 NOTICE。Submission 3 的 store-copy-gemini-draft.json 與 store-third-party-terms.json 記錄舊版草稿，不能直接沿用於新版。須同步更新各語言的授權範圍、第三方連結與購買者使用條款，再送審。
 
 以下命令請在同一個 PowerShell 工作階段中，從 repository root 先進入 `app/`，再依序執行本手冊後續步驟：
 
@@ -132,26 +141,27 @@ Store 路徑要求 Partner Center 已保留的產品 identity。`-StoreRelease` 
 
 版本需為四段數字且各段不超過 65535；Store 的第四段 revision 必須為 `0`。每次上傳使用 Partner Center 尚未使用且高於已發行版本的版本號。例如既有私人群組版本為 `0.1.1.0`，後續版本須依 Partner Center 的實際狀態選更高版本；不可重用已上傳版本，也不要只遞增第四段。
 
-確認 T55 的版本設定／既有 Store 狀態已審核，並已用本輪來源重建且驗證 dist 後，將 `$run` 設為此次唯一建置目錄，執行：
+確認 T55 的版本設定及既有 Store 狀態，並用本輪來源重建且驗證 dist。Submission 3 已用過 `0.1.2.0`，請輸入經後台核對的新版本，使用專屬建置目錄。
 
 ```powershell
-$run = 'build/msix-store-0.1.2.0'
+$storeVersion = Read-Host '輸入已核對且未使用的四段 Store 版本號'
+$run = "build/msix-store-$storeVersion"
 pwsh -File packaging/build_msix.ps1 `
   -StoreRelease `
   -StoreIdentityConfigPath packaging/store-identity.local.json `
   -DistDir dist/CloudHime `
   -OutputDir "$run/output" `
-  -Version 0.1.2.0 `
+  -Version $storeVersion `
   -CreateUpload
 ```
 
-此命令例使用 `0.1.2.0` 示範四段格式；只有確認它高於 Partner Center 目前版本、且未曾上傳後才可採用。建置需要 Windows SDK `makeappx.exe`。產物為 `.msix` 及手動組成、內含該 MSIX 的 `.msixupload`；Store 路徑輸入是未簽名套件。Builder 不會代替 Microsoft Store 簽署，也不會提交 Partner Center。上傳後的 Microsoft re-signing、認證、發布與安裝更新由 Partner Center／Store 流程完成；未取得該流程證據前，不宣稱已簽署、通過認證或發布。
+建置需要 Windows SDK `makeappx.exe`。產物為 `.msix` 及手動組成、內含該 MSIX 的 `.msixupload`；Store 路徑輸入是未簽名套件。Builder 不會代替 Microsoft Store 簽署，也不會提交 Partner Center。上傳後的 Microsoft re-signing、認證、發布與安裝更新由 Partner Center／Store 流程完成；未取得該流程證據前，不宣稱已簽署、通過認證或發布。
 
 `build_msix.ps1` 在打包前執行 release dist 驗證；Store identity 或版本 guard、dist preflight、SDK 或打包任一失敗都應視為未完成。它在失敗時會移除此次目標套件／upload 檔與暫存目錄，但不會修復 dist；為避免碰到舊檔，必須為每次執行指定新的專屬 `OutputDir`，不要讓不同建置同時執行。檢查設定、版本與失敗階段後，使用新目錄重跑；不要手動把開發簽章套件改成 Store 輸入。
 
-## 歷史驗收快照與恢復順序
+## 歷史驗收快照
 
-2026-10-20 最新對帳：固定 0.1.2.0 候選仍在 Submission 3 草稿，提交認證按鈕停用。來源 CI147 八項必要成功、兩項手動 frozen skipped；稅務個人識別碼格式問題已向 Microsoft 補件。完成狀態、未完成驗收及本輪外部頁面限制見[最新收尾紀錄](reviews/2026-10-20-store-closeout.md)。歷史候選證據與下列實際操作門檻繼續保留。
+以下紀錄依日期倒序排列，僅適用於當時的套件、受眾與價格。2026-10-20 對帳時，0.1.2.0 候選仍在 Submission 3 草稿，提交認證按鈕停用。來源 CI147 八項必要檢查成功，兩項手動 frozen 跳過。稅務個人識別碼格式問題已向 Microsoft 補件。詳見[當日收尾紀錄](reviews/2026-10-20-store-closeout.md)。
 
 截至 2026-10-07，0.1.2.0 候選的 host frozen import／OCR／CPU vision／GUI 檢查通過；全新 Windows Sandbox 的安裝、合成設定更新保留、副本 import／CPU vision、Qt 載入與 AUMID 啟動亦通過。完整 WACK 總判定 PASS：13 個必要測項全部通過，9 個選用測項通過、2 個選用測項失敗；不代表全部測項或 Windows S 模式相容。沙箱 Windows OCR 尚未通過，獨立原生 MSIX／真正 AUMID 對照亦在辨識階段回傳 E_FAIL，根因未定。獨立三席與仲裁已完成，未查證出需修補的程式碼缺陷；正式評論仍因驗收缺口而 blocked。四語 Gemini 行銷文案與額外條款已保存至商店草稿。0.1.2.0 候選已上傳並保存至 Submission 3 草稿，重開核對版本／x64／最低 Windows 版本一致；後台保留 runFullTrust 審核警告，尚未送認證或發布。最終 GUI 完整操作、真實設定升級、乾淨 Windows OCR 及 Store 認證仍待完成。完整證據與限制見[本輪驗收紀錄](reviews/2026-10-07-release-integrity.md)。Microsoft Store 正式現行版本仍為 `0.1.1.0`。
 
@@ -159,13 +169,13 @@ pwsh -File packaging/build_msix.ps1 `
 
 正式 SDK 隔離環境的完整 WACK 已取得 exit 0、`OVERALL_RESULT=PASS`、`PARTIAL_RUN=FALSE`；13 個 required 測項全 PASS。另有 10 個 optional PASS、1 個 optional FAIL：blocked executable 掃描器回報 `OverflowException`，未定位觸發檔案。這不是全部測項通過或 Windows S 模式相容的證據；[Microsoft 的 Desktop Bridge 規則](https://learn.microsoft.com/en-us/windows/uwp/debug-test-perf/windows-desktop-bridge-app-tests)以 required 測項決定總判定。完整報告、來源／產物雜湊及限制見 [10/05 驗收紀錄](reviews/2026-10-05-wack-critique.md)。
 
-四席正式評論保留 `limited`：完整 GUI 操作、真實使用設定升級、Partner Center 認證與實際 Store 更新尚未驗收。Submission 3 已保存免費私人預覽草稿；本輪 `0.1.2.0` 尚未上傳，草稿與本機 WACK 不能替代認證結果。
+2026 年 10 月該次四席正式評論保留 `limited`。當時未完整驗收 GUI 操作、真實使用設定升級、Partner Center 認證與實際 Store 更新。該次紀錄只適用當時的 0.1.2.0，現況見本頁開頭。
 
-恢復工作時依序處理：
+## 公開更新的驗收順序
 
-1. 使用固定候選 `dist/CloudHime/CloudHime.exe` 完成完整操作旅程：框選 → OCR／翻譯 → 字幕、取消框選、暫停保留字幕 → 繼續、忙碌時設定／停止、正常關閉。原生工具目前能讀元件名稱，但擷取／點擊失敗；自動化與合成結果不能替代這項實際操作證據。記錄使用引擎、操作步驟與結果；遇到異常先保留可重現步驟。
+每個版本分開保留驗收證據。撤回的 0.1.2.0、先前候選檔與正式送審包各自核對，不能沿用其他套件的通過紀錄。
+
+1. 使用與套件逐檔比對過的凍結程式檢查匯入、Windows OCR、漫畫框與橫直排、設定頁、CPU／GPU 本機看圖及關閉流程。合成圖、模擬翻譯、人工桌面操作與真實翻譯品質分開記錄。
 2. 在獨立測試環境驗證實際使用設定的升級保留；既有合成 LocalState 雜湊相同只證明合成資料保留。不要用自簽測試包覆蓋主機 Store 安裝。
-3. 上傳前重新核對 Partner Center 現行 identity、版本是否未用、免費私人預覽範圍及 upload 雜湊。評議若修正產品程式或資產，才從新來源重建並重跑受影響 smoke；只改發行 helper／文件不會改變固定產品候選。
-4. 完成私人預覽認證後，保存實際 Partner Center 結果，再驗證 Store 安裝／版本更新與無 SmartScreen 警告。上述操作與正式評論未收斂前，不將 CH-T55 標為 Done，也不進行公開發行。
-
-CH-T56 正式任務仍為 Backlog 並依賴 CH-T55 Review。本文件是發行操作草稿，不代表 T55 或 T56 已完成，也不會因文件存在而改變 MissionCenter 狀態。
+3. 上傳前核對產品身分、版本及原始 MSIX 與上傳封裝內檔案的 SHA-256。在 Partner Center 確認最終檔名、裝置覆蓋、舊檔移除、公開可搜尋、各市場免費及通過即發佈。確認能力申請與四份刊登內容後只送件一次。
+4. 以後台確認預處理、認證、發佈結果，再核對公開商店頁與實際取得情形。將商店可見性、安裝或更新成功、使用者真實設定保留與本機測試分列。未完成的驗收保留於 CH-T55。

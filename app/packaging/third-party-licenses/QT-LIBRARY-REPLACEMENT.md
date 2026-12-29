@@ -1,6 +1,8 @@
 # Qt 函式庫與原始碼
 
-CloudHime 使用動態連結的 Qt／PySide6／Shiboken 6.10.1，其 LGPLv3 權利與產品的 Apache 2.0 授權分別適用。可為了修改這些函式庫、除錯修改內容而進行 LGPL 所允許的逆向工程；CloudHime 的產品條款不得限制這項權利。
+CloudHime 使用動態連結的 Qt／PySide6／Shiboken 6.10.1，其 LGPLv3 權利獨立適用。可為了修改這些函式庫、除錯修改內容而進行 LGPL 所允許的逆向工程；CloudHime 的產品條款不得限制這項權利。
+
+CloudHime 自有內容的授權範圍見 `LICENSE`。CloudHime Personal Use License 1.0 僅適用於符合條件的新增與修改。先前依 Apache License 2.0 提供的內容仍沿用原條款，第三方元件各自的授權不變。
 
 來源版本：
 

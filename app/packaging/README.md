@@ -10,7 +10,9 @@ makeappx.exe 由 Windows SDK 提供。預設開發 Publisher 只適合本機驗�
 
 模型放在 `_internal/models`，執行時直接讀取，完整性 receipt 仍寫在使用者 AppData。隨附 `NOTICE.txt`、模型使用條款與官方條款／禁止使用政策副本。`CLOUDHIME_RELEASE_FLAVOR=light` 可明確建立不附模型的輕量包；此時沿用受管 AppData 下載路徑。MSIX 會沿用輸入 dist 的模型種類，真正 Store／乾淨機驗收仍須另做。
 
-GitHub 免費發行只提供原始碼，不提供 EXE 或模型。Microsoft Store 付費版本使用 full dist，內含 EXE 與固定模型／projector。建置會先驗證輕量 dist，再依 `CLOUDHIME_RELEASE_FLAVOR=full` 將模型加入供 MSIX 使用的 dist 並重新驗證 full；模型不進 GitHub，也不做分卷。GitHub Actions 可執行 frozen build 與驗證，但不會上傳 EXE artifact；非二進位的 dependency reports／SBOM 仍可作為 CI artifact。模型版本不變時可保留 `_internal/models`，但目前沒有宣稱已實作自動差異更新器。THIRD_PARTY_NOTICES.md 與 LICENSE 由 PyInstaller release bundle 隨包提供。
+GitHub 只提供原始碼，不提供官方 EXE 或模型。依[發行手冊](../../docs/release-two-track.md)，Microsoft Store 免費版仍使用含 EXE、固定模型與 projector 的完整包。`full` 和 `light` 只區分是否隨附模型，與售價無關。
+
+建置會先驗證輕量 dist，再依 `CLOUDHIME_RELEASE_FLAVOR=full` 將模型加入供 MSIX 使用的 dist 並重新驗證 full；模型不進 GitHub，也不做分卷。GitHub Actions 可執行 frozen build 與驗證，但不會上傳 EXE artifact；非二進位的 dependency reports／SBOM 仍可作為 CI artifact。模型版本不變時可保留 `_internal/models`，但目前沒有宣稱已實作自動差異更新器。THIRD_PARTY_NOTICES.md 與 LICENSE 由 PyInstaller release bundle 隨包提供。
 
 LICENSE、NOTICE、AUTHORS.md、BRANDING.md 與 THIRD_PARTY_NOTICES.md 均隨 PyInstaller release bundle 提供；dist preflight 會拒絕缺少或空白的告知檔。LICENSE 同時收錄新版個人使用條款與舊版 Apache 2.0 全文，署名告知不改變既有權利；模型與第三方元件沿用各自條款。
 
